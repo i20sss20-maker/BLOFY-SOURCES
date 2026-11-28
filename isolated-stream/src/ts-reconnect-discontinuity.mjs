@@ -3,7 +3,7 @@
 // Adaptation-only markers preserve all original payload bytes and avoid
 // borrowing payload space. Null packets are not marked.
 const PACKET=188;
-export function createTsReconnectDiscontinuity(){
+export function createTsReconnectDiscontinuity({mark=true}={}){
  const seen=new Uint8Array(8192);
  let tail=Buffer.alloc(0),passthrough=false,marked=0,inserted=0,discarded=0;
  function push(chunk){
@@ -17,7 +17,7 @@ export function createTsReconnectDiscontinuity(){
     // Unexpected layout: preserve bytes and stop changing this session.
     passthrough=true;break;
    }
-   if(pid===8191||seen[pid]||data[p+1]&0x80)continue;
+   if(!mark||pid===8191||seen[pid]||data[p+1]&0x80)continue;
    seen[pid]=1;
    if(p>start)parts.push(data.subarray(start,p));
    const cc=data[p+3]&15;
