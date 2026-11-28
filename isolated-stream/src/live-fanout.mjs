@@ -5,7 +5,22 @@ import {createHash} from 'node:crypto';
 import {setTimeout as sleep,setImmediate as yieldIo} from 'node:timers/promises';
 import {assertPublicMediaUrl} from './relay-guard.mjs';
 import {createTsAudioInspector} from './ts-audio-inspector.mjs';
+import {createTsClockProbe} from './ts-clock-probe.mjs';
 import {createRelayIngressHold} from './engine-ingress-hold.mjs';
+
+// Keep retry storms from synchronizing independent licensed feeds. A single
+// feed keeps the existing delay; concurrent feeds get a bounded per-feed
+// offset without opening overlapping upstream connections.
+export function relayRetryDelayMs(attempt,channelNumber,activeFeeds,reason='',mediaDurationMs=0){
+  // A clean EOF has already ended the response. The caller still waits for
+  // the existing release guard before retrying. Reduce only the first EOF
+  // backoff; repeated failures and transport errors retain the normal budget.
+  const cleanFirstEnd=attempt===1&&reason==='fanout_upstream_ended'&&mediaDurationMs>=8000;
+  const base=cleanFirstEnd?100:Math.min(2000,250*Math.pow(2,Math.max(0,attempt-1)));
+  if(activeFeeds<2)return base;
+  const offset=cleanFirstEnd?(channelNumber*53)%76:(channelNumber*73)%151;
+  return Math.min(2000,base+offset);
+}
 
 export function createLiveFanout({
   fetchImpl=fetch,lookup,maxFeeds=8,maxViewersPerFeed=128,maxTotalViewers=maxFeeds*maxViewersPerFeed,
@@ -95,7 +110,8 @@ export function createLiveFanout({
     peakViewersOnOneFeed:0,viewerLimitRejections:0,totalViewerLimitRejections:0,peakTotalViewers:0,
     maxInputChunkBytes:0,maxQueuedAtSlowDisconnectBytes:0,
     initialRetries:0,reconnectRecovered:0,sourceOutages:0,
-    lateJoinReplays:0,lateJoinReplayBytes:0};
+    lateJoinReplays:0,lateJoinReplayBytes:0,
+    viewerPaceWaits:0,viewerPaceWaitMs:0,maxViewerPaceWaitMs:0,viewerPaceBudgetExhausted:0,staleBootstrapChunksSkipped:0};
   // Fixed allowlist of diagnostic categories. Never report upstream URL,
   // username/password, IP, ticket or exception message in public metrics.
   const failureReasons=Object.create(null);
@@ -179,13 +195,19 @@ export function createLiveFanout({
   function discardRecent(row){
     row.recentChunks=[];row.recentBytes=0;
   }
-  function rememberRecent(row,chunk){
+  function rememberRecent(row,chunk,receivedAt){
     if(lateJoinReplayBytes===0||!chunk.length)return;
+    const now=clock();
+    // A chunk delayed by local backpressure is not fresh just because it
+    // was recently written. Never give a newly joining viewer that backlog.
+    pruneRecent(row,now);
+    if(receivedAt>now||now-receivedAt>lateJoinReplayAgeMs){
+      counters.staleBootstrapChunksSkipped++;return;
+    }
     const value=chunk.length>lateJoinReplayBytes
       ?Buffer.from(chunk.subarray(chunk.length-lateJoinReplayBytes))
       :chunk; // deliver owns this immutable Buffer; do not duplicate every packet.
-    const now=clock();
-    row.recentChunks.push({at:now,bytes:value});
+    row.recentChunks.push({at:receivedAt,bytes:value});
     row.recentBytes+=value.length;
     pruneRecent(row,now);
   }
@@ -205,8 +227,9 @@ export function createLiveFanout({
     }
     if(row.recentChunks.length)counters.lateJoinReplays++;
   }
-  function deliver(row,chunk){
+  function deliver(row,chunk,receivedAt){
     row.lastMediaAt=clock();
+    row.maxLocalDeliveryDelayMs=Math.max(row.maxLocalDeliveryDelayMs||0,Math.max(0,row.lastMediaAt-receivedAt));
     // Parse only in-flight MPEG-TS metadata, with a strict memory/CPU cap.
     // Never decode, change a byte, or open an extra connection to the provider.
     if(row.trackInspector&&!row.trackBudgetComplete){
@@ -235,7 +258,9 @@ export function createLiveFanout({
     // Aggregate-only bandwidth accounting: counts upstream bytes once,
     // outbound bytes as queued writes (not verified network delivery).
     counters.sourceBytesReceived+=chunk.length;
-    rememberRecent(row,chunk);
+    // Read-only PCR evidence, isolated from the delivery path on failure.
+    if(row.clockProbe){try{row.clockProbe.push(chunk)}catch{row.clockProbe=null}}
+    rememberRecent(row,chunk,receivedAt);
     for(const viewer of [...row.viewers]){
       if(viewer.destroyed||viewer.writableEnded){row.viewers.delete(viewer);continue;}
       // Never let a stalled receiver accumulate unbounded data in memory.
@@ -260,26 +285,43 @@ export function createLiveFanout({
   // reader instead of killing a healthy decoder during a short startup burst.
   // Never slow healthy peers: as soon as another live viewer joins, resume
   // normal isolation. Bound waiting and retain the same strict queue cap.
-  async function paceSoleViewer(row,bytes){
-    const deadline=performance.now()+2000;
-    while(!row.controller.signal.aborted&&feeds.get(row.key)===row&&row.viewers.size===1){
-      const viewer=row.viewers.values().next().value;
-      if(viewer.destroyed||viewer.writableEnded||viewer.writableLength+bytes<=maxViewerQueueBytes)return;
-      if(performance.now()>=deadline)return;
-      await sleep(10);
+  async function paceSoleViewer(row,bytes,deadline){
+    const started=performance.now();
+    let exhausted=false;
+    try{
+      while(!row.controller.signal.aborted&&feeds.get(row.key)===row&&row.viewers.size===1){
+        const viewer=row.viewers.values().next().value;
+        if(viewer.destroyed||viewer.writableEnded||viewer.writableLength+bytes<=maxViewerQueueBytes)return;
+        const remaining=deadline-performance.now();
+        if(remaining<=0){exhausted=true;return;}
+        await sleep(Math.min(10,remaining));
+      }
+    }finally{
+      const elapsed=Math.max(0,performance.now()-started);
+      counters.viewerPaceWaits++;
+      counters.viewerPaceWaitMs+=elapsed;
+      counters.maxViewerPaceWaitMs=Math.max(counters.maxViewerPaceWaitMs,elapsed);
+      row.viewerPaceWaitMs=(row.viewerPaceWaitMs||0)+elapsed;
+      if(exhausted)counters.viewerPaceBudgetExhausted++;
     }
   }
   // Copy slices so the bootstrap cache cannot retain an oversized backing buffer.
-  async function deliverBurst(row,chunk){
+  async function deliverBurst(row,chunk,receivedAt){
+    row.lastUpstreamReadAt=receivedAt;
     counters.maxInputChunkBytes=Math.max(counters.maxInputChunkBytes,chunk.length);
     const sliceBytes=128*1024;
+    // Share one pacing budget across an entire upstream chunk. Previously
+    // every slice could wait another two seconds, delaying the live reader.
+    let paceDeadline=null;
     for(let offset=0;offset<chunk.length;offset+=sliceBytes){
       if(row.controller.signal.aborted||feeds.get(row.key)!==row)return;
       const size=Math.min(sliceBytes,chunk.length-offset);
-      if(row.viewers.size===1&&row.viewers.values().next().value.writableLength+size>maxViewerQueueBytes)
-        await paceSoleViewer(row,size);
+      if(row.viewers.size===1&&row.viewers.values().next().value.writableLength+size>maxViewerQueueBytes){
+        paceDeadline??=performance.now()+2000;
+        await paceSoleViewer(row,size,paceDeadline);
+      }
       if(row.controller.signal.aborted||feeds.get(row.key)!==row)return;
-      deliver(row,chunk.length<=sliceBytes?chunk:Buffer.from(chunk.subarray(offset,offset+size)));
+      deliver(row,chunk.length<=sliceBytes?chunk:Buffer.from(chunk.subarray(offset,offset+size)),receivedAt);
       if(offset+size<chunk.length)await yieldIo();
     }
   }
@@ -449,6 +491,7 @@ export function createLiveFanout({
             throw Error('provider_not_ts');
           counters.upstreamSessionsOpened++;
           row.sourceStarts++;
+          row.clockProbe?.beginSession();
           // Every accepted upstream session may have a different MPEG-TS
           // program/codec after a permitted reconnect. Evidence is scoped
           // to current publisher only, not the previously connected origin.
@@ -477,7 +520,7 @@ export function createLiveFanout({
           firstMediaAt=lastMediaAt=clock();
           if(!everDelivered)recordLatency('startup',row.admittedAt);
           else if(row.lastMediaAt!==null)recordLatency('recovery',row.lastMediaAt);
-          await deliverBurst(row,Buffer.from(first.value));
+          await deliverBurst(row,Buffer.from(first.value),lastMediaAt);
           everDelivered=true;
           while(!row.controller.signal.aborted){
             const part=await nextChunk(reader,readIdleTimeoutMs,attemptController,stopAttempt);
@@ -487,7 +530,7 @@ export function createLiveFanout({
             }
             if(part.value?.length){
               lastMediaAt=clock();
-              await deliverBurst(row,Buffer.from(part.value));
+              await deliverBurst(row,Buffer.from(part.value),lastMediaAt);
               if(lastMediaAt-firstMediaAt>=8000)cooldowns.delete(row.key);
             }
           }
@@ -497,6 +540,9 @@ export function createLiveFanout({
           const message=String(error?.message||'');
           const reason=allowedReasons.has(message)?message:'other_transport';
           failureReasons[reason]=(failureReasons[reason]||0)+1;
+          row.lastFailureReason=reason;
+          row.lastUpstreamMediaDurationMs=firstMediaAt===null||lastMediaAt===null
+            ?null:Math.max(0,lastMediaAt-firstMediaAt);
           // A failed DNS resolution can be temporary, unlike an explicitly
           // private address or invalid redirect. Retry only within the
           // existing sequential budget; validate again before any GET.
@@ -556,7 +602,8 @@ export function createLiveFanout({
         }
         if(!retry)break;
         const retryNumber=everDelivered?failedAttempts:initialFailures;
-        const delay=Math.min(2000,250*Math.pow(2,retryNumber-1));
+        const delay=relayRetryDelayMs(retryNumber,row.channelNumber,feeds.size,row.lastFailureReason,row.lastUpstreamMediaDurationMs);
+        row.lastRetryDelayMs=delay;
         try{await sleep(delay,undefined,{signal:row.controller.signal});}
         catch(error){if(!row.controller.signal.aborted)throw error;break;}
       }
@@ -722,7 +769,7 @@ export function createLiveFanout({
         channelNumber:++feedSequence,reconnects:0,sourceStarts:0,lastMediaAt:null,
         state:'starting',idleTimer:null,startedAt:null,admittedAt:clock(),providerRetryAfterMs:0,
         trackInspector:createTsAudioInspector(),trackInspectedAt:null,
-        trackBudgetComplete:false,recentChunks:[],recentBytes:0};
+        trackBudgetComplete:false,recentChunks:[],recentBytes:0,clockProbe:createTsClockProbe()};
       feeds.set(key,row);
     }
     if(row.idleTimer){clearTimeout(row.idleTimer);row.idleTimer=null;}
@@ -770,6 +817,13 @@ export function createLiveFanout({
     channels:[...feeds.values()].map(row=>({
       channel:row.channelNumber,state:row.state,viewers:row.viewers.size,
       sourceStarts:row.sourceStarts,reconnects:row.reconnects,
+      lastFailureReason:row.lastFailureReason??null,
+      lastUpstreamMediaDurationMs:row.lastUpstreamMediaDurationMs??null,
+      lastRetryDelayMs:row.lastRetryDelayMs??null,
+      viewerPaceWaitMs:Math.round(row.viewerPaceWaitMs||0),
+      maxLocalDeliveryDelayMs:row.maxLocalDeliveryDelayMs||0,
+      lastUpstreamReadAgeMs:row.lastUpstreamReadAt==null?null:Math.max(0,clock()-row.lastUpstreamReadAt),
+      transportClock:row.clockProbe?.summary()??null,
       lastMediaAgeMs:row.lastMediaAt===null?null:Math.max(0,clock()-row.lastMediaAt),
       activeForMs:row.startedAt===null?null:Math.max(0,clock()-row.startedAt),
       trackInspectedAt:row.trackInspectedAt,
