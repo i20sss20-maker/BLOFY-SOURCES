@@ -111,7 +111,7 @@ export function createLiveFanout({
     maxInputChunkBytes:0,maxQueuedAtSlowDisconnectBytes:0,
     initialRetries:0,reconnectRecovered:0,sourceOutages:0,
     lateJoinReplays:0,lateJoinReplayBytes:0,
-    viewerPaceWaits:0,viewerPaceWaitMs:0,maxViewerPaceWaitMs:0,viewerPaceBudgetExhausted:0};
+    viewerPaceWaits:0,viewerPaceWaitMs:0,maxViewerPaceWaitMs:0,viewerPaceBudgetExhausted:0,staleBootstrapChunksSkipped:0};
   // Fixed allowlist of diagnostic categories. Never report upstream URL,
   // username/password, IP, ticket or exception message in public metrics.
   const failureReasons=Object.create(null);
@@ -195,13 +195,19 @@ export function createLiveFanout({
   function discardRecent(row){
     row.recentChunks=[];row.recentBytes=0;
   }
-  function rememberRecent(row,chunk){
+  function rememberRecent(row,chunk,receivedAt){
     if(lateJoinReplayBytes===0||!chunk.length)return;
+    const now=clock();
+    // A chunk delayed by local backpressure is not fresh just because it
+    // was recently written. Never give a newly joining viewer that backlog.
+    pruneRecent(row,now);
+    if(receivedAt>now||now-receivedAt>lateJoinReplayAgeMs){
+      counters.staleBootstrapChunksSkipped++;return;
+    }
     const value=chunk.length>lateJoinReplayBytes
       ?Buffer.from(chunk.subarray(chunk.length-lateJoinReplayBytes))
       :chunk; // deliver owns this immutable Buffer; do not duplicate every packet.
-    const now=clock();
-    row.recentChunks.push({at:now,bytes:value});
+    row.recentChunks.push({at:receivedAt,bytes:value});
     row.recentBytes+=value.length;
     pruneRecent(row,now);
   }
@@ -221,8 +227,9 @@ export function createLiveFanout({
     }
     if(row.recentChunks.length)counters.lateJoinReplays++;
   }
-  function deliver(row,chunk){
+  function deliver(row,chunk,receivedAt){
     row.lastMediaAt=clock();
+    row.maxLocalDeliveryDelayMs=Math.max(row.maxLocalDeliveryDelayMs||0,Math.max(0,row.lastMediaAt-receivedAt));
     // Parse only in-flight MPEG-TS metadata, with a strict memory/CPU cap.
     // Never decode, change a byte, or open an extra connection to the provider.
     if(row.trackInspector&&!row.trackBudgetComplete){
@@ -253,7 +260,7 @@ export function createLiveFanout({
     counters.sourceBytesReceived+=chunk.length;
     // Read-only PCR evidence, isolated from the delivery path on failure.
     if(row.clockProbe){try{row.clockProbe.push(chunk)}catch{row.clockProbe=null}}
-    rememberRecent(row,chunk);
+    rememberRecent(row,chunk,receivedAt);
     for(const viewer of [...row.viewers]){
       if(viewer.destroyed||viewer.writableEnded){row.viewers.delete(viewer);continue;}
       // Never let a stalled receiver accumulate unbounded data in memory.
@@ -299,7 +306,8 @@ export function createLiveFanout({
     }
   }
   // Copy slices so the bootstrap cache cannot retain an oversized backing buffer.
-  async function deliverBurst(row,chunk){
+  async function deliverBurst(row,chunk,receivedAt){
+    row.lastUpstreamReadAt=receivedAt;
     counters.maxInputChunkBytes=Math.max(counters.maxInputChunkBytes,chunk.length);
     const sliceBytes=128*1024;
     // Share one pacing budget across an entire upstream chunk. Previously
@@ -313,7 +321,7 @@ export function createLiveFanout({
         await paceSoleViewer(row,size,paceDeadline);
       }
       if(row.controller.signal.aborted||feeds.get(row.key)!==row)return;
-      deliver(row,chunk.length<=sliceBytes?chunk:Buffer.from(chunk.subarray(offset,offset+size)));
+      deliver(row,chunk.length<=sliceBytes?chunk:Buffer.from(chunk.subarray(offset,offset+size)),receivedAt);
       if(offset+size<chunk.length)await yieldIo();
     }
   }
@@ -512,7 +520,7 @@ export function createLiveFanout({
           firstMediaAt=lastMediaAt=clock();
           if(!everDelivered)recordLatency('startup',row.admittedAt);
           else if(row.lastMediaAt!==null)recordLatency('recovery',row.lastMediaAt);
-          await deliverBurst(row,Buffer.from(first.value));
+          await deliverBurst(row,Buffer.from(first.value),lastMediaAt);
           everDelivered=true;
           while(!row.controller.signal.aborted){
             const part=await nextChunk(reader,readIdleTimeoutMs,attemptController,stopAttempt);
@@ -522,7 +530,7 @@ export function createLiveFanout({
             }
             if(part.value?.length){
               lastMediaAt=clock();
-              await deliverBurst(row,Buffer.from(part.value));
+              await deliverBurst(row,Buffer.from(part.value),lastMediaAt);
               if(lastMediaAt-firstMediaAt>=8000)cooldowns.delete(row.key);
             }
           }
@@ -813,6 +821,8 @@ export function createLiveFanout({
       lastUpstreamMediaDurationMs:row.lastUpstreamMediaDurationMs??null,
       lastRetryDelayMs:row.lastRetryDelayMs??null,
       viewerPaceWaitMs:Math.round(row.viewerPaceWaitMs||0),
+      maxLocalDeliveryDelayMs:row.maxLocalDeliveryDelayMs||0,
+      lastUpstreamReadAgeMs:row.lastUpstreamReadAt==null?null:Math.max(0,clock()-row.lastUpstreamReadAt),
       transportClock:row.clockProbe?.summary()??null,
       lastMediaAgeMs:row.lastMediaAt===null?null:Math.max(0,clock()-row.lastMediaAt),
       activeForMs:row.startedAt===null?null:Math.max(0,clock()-row.startedAt),
