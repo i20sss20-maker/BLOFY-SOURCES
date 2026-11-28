@@ -7,6 +7,16 @@ import {assertPublicMediaUrl} from './relay-guard.mjs';
 import {createTsAudioInspector} from './ts-audio-inspector.mjs';
 import {createRelayIngressHold} from './engine-ingress-hold.mjs';
 
+// Keep retry storms from synchronizing independent licensed feeds. A single
+// feed keeps the existing delay; concurrent feeds get a bounded per-feed
+// offset without opening overlapping upstream connections.
+export function relayRetryDelayMs(attempt,channelNumber,activeFeeds){
+  const base=Math.min(2000,250*Math.pow(2,Math.max(0,attempt-1)));
+  if(activeFeeds<2)return base;
+  const offset=(channelNumber*73)%151;
+  return Math.min(2000,base+offset);
+}
+
 export function createLiveFanout({
   fetchImpl=fetch,lookup,maxFeeds=8,maxViewersPerFeed=128,maxTotalViewers=maxFeeds*maxViewersPerFeed,
   minViewersToStart=1,
@@ -497,6 +507,9 @@ export function createLiveFanout({
           const message=String(error?.message||'');
           const reason=allowedReasons.has(message)?message:'other_transport';
           failureReasons[reason]=(failureReasons[reason]||0)+1;
+          row.lastFailureReason=reason;
+          row.lastUpstreamMediaDurationMs=firstMediaAt===null||lastMediaAt===null
+            ?null:Math.max(0,lastMediaAt-firstMediaAt);
           // A failed DNS resolution can be temporary, unlike an explicitly
           // private address or invalid redirect. Retry only within the
           // existing sequential budget; validate again before any GET.
@@ -556,7 +569,8 @@ export function createLiveFanout({
         }
         if(!retry)break;
         const retryNumber=everDelivered?failedAttempts:initialFailures;
-        const delay=Math.min(2000,250*Math.pow(2,retryNumber-1));
+        const delay=relayRetryDelayMs(retryNumber,row.channelNumber,feeds.size);
+        row.lastRetryDelayMs=delay;
         try{await sleep(delay,undefined,{signal:row.controller.signal});}
         catch(error){if(!row.controller.signal.aborted)throw error;break;}
       }
@@ -770,6 +784,9 @@ export function createLiveFanout({
     channels:[...feeds.values()].map(row=>({
       channel:row.channelNumber,state:row.state,viewers:row.viewers.size,
       sourceStarts:row.sourceStarts,reconnects:row.reconnects,
+      lastFailureReason:row.lastFailureReason??null,
+      lastUpstreamMediaDurationMs:row.lastUpstreamMediaDurationMs??null,
+      lastRetryDelayMs:row.lastRetryDelayMs??null,
       lastMediaAgeMs:row.lastMediaAt===null?null:Math.max(0,clock()-row.lastMediaAt),
       activeForMs:row.startedAt===null?null:Math.max(0,clock()-row.startedAt),
       trackInspectedAt:row.trackInspectedAt,
