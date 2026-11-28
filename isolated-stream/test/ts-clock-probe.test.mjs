@@ -33,3 +33,18 @@ test('clock evidence does not compare different PIDs or invent a boundary sample
  assert.equal(probe.summary().boundarySamples,0);
  assert.equal(probe.summary().backwardAcross,0);
 });
+
+test('30 virtual hours of continuous PCR crosses natural wrap without false jumps',()=>{
+ const probe=createTsClockProbe();probe.beginSession();
+ const wrap=2**33,step=5*90000;
+ for(let seconds=0;seconds<=30*3600;seconds+=5){
+  probe.push(pcr((seconds*90000)%wrap));
+ }
+ const s=probe.summary();
+ assert.ok(s.samples>=21600);
+ assert.equal(s.sessions,1);
+ assert.equal(s.backwardWithin,0);
+ assert.equal(s.forwardWithin,0);
+ assert.equal(s.backwardAcross,0);
+ assert.equal(s.forwardAcross,0);
+});
