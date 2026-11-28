@@ -10,10 +10,14 @@ import {createRelayIngressHold} from './engine-ingress-hold.mjs';
 // Keep retry storms from synchronizing independent licensed feeds. A single
 // feed keeps the existing delay; concurrent feeds get a bounded per-feed
 // offset without opening overlapping upstream connections.
-export function relayRetryDelayMs(attempt,channelNumber,activeFeeds){
-  const base=Math.min(2000,250*Math.pow(2,Math.max(0,attempt-1)));
+export function relayRetryDelayMs(attempt,channelNumber,activeFeeds,reason=''){
+  // A clean EOF has already ended the response. The caller still waits for
+  // the existing release guard before retrying. Reduce only the first EOF
+  // backoff; repeated failures and transport errors retain the normal budget.
+  const cleanFirstEnd=attempt===1&&reason==='fanout_upstream_ended';
+  const base=cleanFirstEnd?100:Math.min(2000,250*Math.pow(2,Math.max(0,attempt-1)));
   if(activeFeeds<2)return base;
-  const offset=(channelNumber*73)%151;
+  const offset=(channelNumber*73)%(cleanFirstEnd?76:151);
   return Math.min(2000,base+offset);
 }
 
@@ -569,7 +573,7 @@ export function createLiveFanout({
         }
         if(!retry)break;
         const retryNumber=everDelivered?failedAttempts:initialFailures;
-        const delay=relayRetryDelayMs(retryNumber,row.channelNumber,feeds.size);
+        const delay=relayRetryDelayMs(retryNumber,row.channelNumber,feeds.size,row.lastFailureReason);
         row.lastRetryDelayMs=delay;
         try{await sleep(delay,undefined,{signal:row.controller.signal});}
         catch(error){if(!row.controller.signal.aborted)throw error;break;}
