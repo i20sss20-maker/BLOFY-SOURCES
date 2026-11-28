@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import {once} from 'node:events';
+import {once,EventEmitter} from 'node:events';
 import {createLiveFanout,relayRetryDelayMs} from '../src/live-fanout.mjs';
 
 test('concurrent feed retries are staggered and remain bounded',()=>{
@@ -1265,4 +1265,40 @@ test('retired bootstrap bytes are released as soon as a reconnect begins',async(
    if(++calls===1)return new Response(initial);
    return new Response(new ReadableStream({start(c){c.enqueue(fresh)}}));
  }});
+});
+
+test('sole-viewer pacing shares its deadline across slices of a live burst',{timeout:10000},async()=>{
+ const burst=Buffer.alloc(256*1024,0x11);burst[0]=0x47;
+ const broker=createLiveFanout({
+  lookup:async()=>[{address:'8.8.8.8',family:4}],
+  acquireIngressHold:async()=>({ok:true,close:async()=>true}),
+  maxViewerQueueBytes:512*1024,
+  fetchImpl:async()=>new Response(new ReadableStream({start(c){c.enqueue(burst)}}),
+   {headers:{'content-type':'video/mp2t'}})
+ });
+ class SlowViewer extends EventEmitter{
+  headersSent=false;destroyed=false;writableEnded=false;writes=0;firstAt=null;
+  writeHead(){this.headersSent=true}
+  get writableLength(){
+   this.firstAt??=performance.now();
+   return this.writes===0&&performance.now()-this.firstAt>=1200?0:512*1024;
+  }
+  write(){this.writes++;return false}
+  destroy(){this.destroyed=true;this.emit('close')}
+  end(){this.writableEnded=true;this.emit('close')}
+ }
+ const viewer=new SlowViewer();
+ try{
+  await broker.handle({method:'GET'},viewer,SOURCE);
+  const limit=performance.now()+5000;
+  while(!viewer.destroyed&&performance.now()<limit)
+   await new Promise(resolve=>setTimeout(resolve,20));
+  const stats=broker.stats();
+  assert.equal(viewer.writes,1);
+  assert.equal(viewer.destroyed,true);
+  assert.equal(stats.viewerPaceWaits,2);
+  assert.equal(stats.viewerPaceBudgetExhausted,1);
+  assert.ok(stats.viewerPaceWaitMs<2900,'both slices share one two-second pacing budget');
+  assert.equal(stats.slowViewerDisconnects,1);
+ }finally{broker.close()}
 });
