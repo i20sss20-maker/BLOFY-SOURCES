@@ -1258,6 +1258,15 @@ test('retired bootstrap bytes are released as soon as a reconnect begins',async(
    assert.deepEqual(Buffer.from((await reader.read()).value),fresh);
    assert.equal(calls,2);
    assert.equal(fanout.stats().bufferedBootstrapBytes,fresh.length);
+   const events=fanout.stats().events;
+   const end=events.find(x=>x.kind==='reconnecting'),recovered=events.find(x=>x.kind==='recovered');
+   assert.equal(end.reason,'fanout_upstream_ended');
+   assert.equal(end.sourceStarts,1);assert.equal(end.reconnects,1);
+   assert.ok(Number.isFinite(end.lastUpstreamMediaDurationMs));
+   assert.equal(recovered.sourceStarts,2);assert.equal(recovered.reconnects,1);
+   assert.ok(Number.isFinite(recovered.lastRetryDelayMs));
+   assert.ok(Number.isSafeInteger(end.transportClock.samples));
+   assert.ok(!JSON.stringify(events).includes('http'));
    await reader.cancel();
  },{reconnectOnUpstreamEnd:true,lookup:async()=>{
    if(++lookups===3)await gate;
