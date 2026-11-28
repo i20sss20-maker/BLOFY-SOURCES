@@ -16,6 +16,17 @@ test('concurrent feed retries are staggered and remain bounded',()=>{
   }
 });
 
+test('first clean EOF recovers faster while repeated failures retain backoff',()=>{
+  const end='fanout_upstream_ended';
+  assert.equal(relayRetryDelayMs(1,1,1,end),100);
+  assert.equal(relayRetryDelayMs(2,1,1,end),500);
+  assert.equal(relayRetryDelayMs(1,1,1,'other_transport'),250);
+  const delays=[1,2,3,4].map(channel=>relayRetryDelayMs(1,channel,4,end));
+  assert.ok(delays.every(delay=>delay>=100&&delay<=175));
+  assert.equal(new Set(delays).size,4);
+  assert.ok(relayRetryDelayMs(2,1,4,end)>=500);
+});
+
 const SOURCE='https://licensed.example/live/a/b/channel.ts';
 const packet=Buffer.alloc(188*3,0x11);
 for(let i=0;i<packet.length;i+=188)packet[i]=0x47;
