@@ -1,8 +1,32 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import {once} from 'node:events';
-import {createLiveFanout} from '../src/live-fanout.mjs';
+import {once,EventEmitter} from 'node:events';
+import {createLiveFanout,relayRetryDelayMs} from '../src/live-fanout.mjs';
+
+test('concurrent feed retries are staggered and remain bounded',()=>{
+  assert.equal(relayRetryDelayMs(1,1,1),250);
+  assert.equal(relayRetryDelayMs(2,1,1),500);
+  assert.notEqual(relayRetryDelayMs(1,1,2),relayRetryDelayMs(1,2,2));
+  for(let channel=1;channel<=64;channel++){
+    const delays=[1,2,3,4,5].map(attempt=>relayRetryDelayMs(attempt,channel,2));
+    assert.ok(delays[0]>=250&&delays[0]<=400);
+    assert.ok(delays.every(delay=>delay<=2000));
+    assert.ok(delays.every((delay,i)=>i===0||delay>=delays[i-1]));
+  }
+});
+
+test('first clean EOF recovers faster while repeated failures retain backoff',()=>{
+  const end='fanout_upstream_ended';
+  assert.equal(relayRetryDelayMs(1,1,1,end,8000),100);
+  assert.equal(relayRetryDelayMs(1,1,1,end,7999),250);
+  assert.equal(relayRetryDelayMs(2,1,1,end,8000),500);
+  assert.equal(relayRetryDelayMs(1,1,1,'other_transport'),250);
+  const delays=[1,2,3,4].map(channel=>relayRetryDelayMs(1,channel,4,end,8000));
+  assert.ok(delays.every(delay=>delay>=100&&delay<=175));
+  assert.equal(new Set(delays).size,4);
+  assert.ok(relayRetryDelayMs(2,1,4,end,8000)>=500);
+});
 
 const SOURCE='https://licensed.example/live/a/b/channel.ts';
 const packet=Buffer.alloc(188*3,0x11);
@@ -1242,4 +1266,145 @@ test('retired bootstrap bytes are released as soon as a reconnect begins',async(
    if(++calls===1)return new Response(initial);
    return new Response(new ReadableStream({start(c){c.enqueue(fresh)}}));
  }});
+});
+
+test('sole-viewer pacing shares its deadline across slices of a live burst',{timeout:10000},async()=>{
+ const burst=Buffer.alloc(256*1024,0x11);burst[0]=0x47;
+ const broker=createLiveFanout({
+  lookup:async()=>[{address:'8.8.8.8',family:4}],
+  acquireIngressHold:async()=>({ok:true,close:async()=>true}),
+  maxViewerQueueBytes:512*1024,
+  fetchImpl:async()=>new Response(new ReadableStream({start(c){c.enqueue(burst)}}),
+   {headers:{'content-type':'video/mp2t'}})
+ });
+ class SlowViewer extends EventEmitter{
+  headersSent=false;destroyed=false;writableEnded=false;writes=0;firstAt=null;
+  writeHead(){this.headersSent=true}
+  get writableLength(){
+   this.firstAt??=performance.now();
+   return this.writes===0&&performance.now()-this.firstAt>=1200?0:512*1024;
+  }
+  write(){this.writes++;return false}
+  destroy(){this.destroyed=true;this.emit('close')}
+  end(){this.writableEnded=true;this.emit('close')}
+ }
+ const viewer=new SlowViewer();
+ try{
+  await broker.handle({method:'GET'},viewer,SOURCE);
+  const limit=performance.now()+5000;
+  while(!viewer.destroyed&&performance.now()<limit)
+   await new Promise(resolve=>setTimeout(resolve,20));
+  const stats=broker.stats();
+  assert.equal(viewer.writes,1);
+  assert.equal(viewer.destroyed,true);
+  assert.equal(stats.viewerPaceWaits,2);
+  assert.equal(stats.viewerPaceBudgetExhausted,1);
+  assert.ok(stats.viewerPaceWaitMs<2900,'both slices share one two-second pacing budget');
+  assert.equal(stats.slowViewerDisconnects,1);
+ }finally{broker.close()}
+});
+
+test('a locally delayed upstream chunk is never cached as fresh for a late viewer',{timeout:5000},async()=>{
+ let now=1000;
+ const broker=createLiveFanout({
+  clock:()=>now,lateJoinReplayAgeMs:100,maxViewerQueueBytes:512*1024,
+  lookup:async()=>[{address:'8.8.8.8',family:4}],
+  acquireIngressHold:async()=>({ok:true,close:async()=>true}),
+  fetchImpl:async()=>new Response(new ReadableStream({start(c){c.enqueue(packet)}}),
+   {headers:{'content-type':'video/mp2t'}})
+ });
+ class Viewer extends EventEmitter{
+  headersSent=false;destroyed=false;writableEnded=false;writes=0;reads=0;
+  writeHead(){this.headersSent=true}
+  get writableLength(){
+   if(this.reads++===0){now+=500;return 512*1024}
+   return 0;
+  }
+  write(){this.writes++;return true}
+  destroy(){this.destroyed=true;this.emit('close')}
+  end(){this.writableEnded=true;this.emit('close')}
+ }
+ const viewer=new Viewer();
+ try{
+  await broker.handle({method:'GET'},viewer,SOURCE);
+  for(let i=0;i<100&&viewer.writes===0;i++)await new Promise(r=>setTimeout(r,10));
+  const stats=broker.stats();
+  assert.equal(viewer.writes,1,'existing viewer still receives media');
+  assert.equal(stats.bufferedBootstrapBytes,0,'stale source bytes are not replayable');
+  assert.equal(stats.staleBootstrapChunksSkipped,1);
+  assert.equal(stats.channels[0].maxLocalDeliveryDelayMs,500);
+  assert.equal(stats.channels[0].lastUpstreamReadAgeMs,500);
+  assert.equal(stats.channels[0].lastMediaAgeMs,0);
+ }finally{broker.close()}
+});
+
+test('virtual 24-hour two-channel soak isolates repeated clean EOF and preserves live viewers',{timeout:15000},async()=>{
+ let now=1000;
+ const writers={},starts={a:0,b:0};
+ const scopes={a:'550e8400-e29b-41d4-a716-446655440000',b:'550e8400-e29b-41d4-a716-446655440001'};
+ const broker=createLiveFanout({
+  clock:()=>now,maxFeeds:4,reconnectOnUpstreamEnd:true,
+  lookup:async()=>[{address:'8.8.8.8',family:4}],
+  acquireIngressHold:async()=>({ok:true,close:async()=>true}),
+  fetchImpl:async url=>{
+   const key=url.pathname.endsWith('/a.ts')?'a':'b';
+   starts[key]++;
+   return new Response(new ReadableStream({start(c){writers[key]=c}}),
+    {headers:{'content-type':'video/mp2t'}});
+  }
+ });
+ class Viewer extends EventEmitter{
+  headersSent=false;destroyed=false;writableEnded=false;writableLength=0;
+  writes=0;lastMark=null;
+  writeHead(status){assert.equal(status,200);this.headersSent=true}
+  write(bytes){this.writes++;this.lastMark=bytes[1];return true}
+  destroy(){this.destroyed=true;this.emit('close')}
+  end(){this.writableEnded=true;this.emit('close')}
+ }
+ const viewers={a:new Viewer(),b:new Viewer()};
+ const until=async fn=>{
+  const deadline=performance.now()+4000;
+  while(!fn()&&performance.now()<deadline)await new Promise(r=>setTimeout(r,5));
+  assert.ok(fn(),'expected bounded soak progress');
+ };
+ const send=(key,mark)=>{
+  const bytes=Buffer.from(packet);bytes[1]=mark;
+  writers[key].enqueue(bytes);
+ };
+ try{
+  for(const key of ['a','b'])await broker.handle({method:'GET'},viewers[key],
+   'https://licensed.example/live/account/'+key+'.ts',
+   {licensedSourceId:scopes[key],providerMaxConcurrentFeeds:1});
+  await until(()=>writers.a&&writers.b);
+  send('a',1);send('b',1);await until(()=>viewers.a.writes===1&&viewers.b.writes===1);
+  for(let hour=1;hour<=24;hour++){
+   now+=3600000;
+   const mark=hour+1;
+   if(hour%4===0){
+    // Send sustained media before the simulated EOF, preserving the
+    // existing retry budget and healthy channel.
+    send('a',mark);send('b',mark);
+    await until(()=>viewers.a.lastMark===mark&&viewers.b.lastMark===mark);
+    const old=writers.a;old.close();
+    const healthyWrites=viewers.b.writes;
+    send('b',100+hour);await until(()=>viewers.b.writes===healthyWrites+1);
+    await until(()=>writers.a!==old);
+    send('a',100+hour);await until(()=>viewers.a.lastMark===100+hour);
+   }else{
+    send('a',mark);send('b',mark);
+    await until(()=>viewers.a.lastMark===mark&&viewers.b.lastMark===mark);
+   }
+   const stats=broker.stats();
+   assert.equal(stats.viewers,2);assert.equal(stats.activeFeeds,2);
+   assert.equal(stats.slowViewerDisconnects,0);
+   assert.equal(stats.sourceReleaseStalls,0);
+   assert.ok(stats.bufferedBootstrapBytes<=2*stats.lateJoinReplayLimitBytes);
+  }
+  const stats=broker.stats();
+  assert.deepEqual(starts,{a:7,b:1});
+  assert.equal(stats.reconnectRecovered,6);
+  assert.equal(stats.reconnectExhaustions,0);
+  assert.equal(viewers.a.writes,31);assert.equal(viewers.b.writes,31);
+  assert.ok(Object.values(viewers).every(v=>!v.destroyed&&!v.writableEnded));
+ }finally{broker.close()}
 });
