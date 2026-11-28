@@ -109,7 +109,8 @@ export function createLiveFanout({
     peakViewersOnOneFeed:0,viewerLimitRejections:0,totalViewerLimitRejections:0,peakTotalViewers:0,
     maxInputChunkBytes:0,maxQueuedAtSlowDisconnectBytes:0,
     initialRetries:0,reconnectRecovered:0,sourceOutages:0,
-    lateJoinReplays:0,lateJoinReplayBytes:0};
+    lateJoinReplays:0,lateJoinReplayBytes:0,
+    viewerPaceWaits:0,viewerPaceWaitMs:0,maxViewerPaceWaitMs:0,viewerPaceBudgetExhausted:0};
   // Fixed allowlist of diagnostic categories. Never report upstream URL,
   // username/password, IP, ticket or exception message in public metrics.
   const failureReasons=Object.create(null);
@@ -274,24 +275,40 @@ export function createLiveFanout({
   // reader instead of killing a healthy decoder during a short startup burst.
   // Never slow healthy peers: as soon as another live viewer joins, resume
   // normal isolation. Bound waiting and retain the same strict queue cap.
-  async function paceSoleViewer(row,bytes){
-    const deadline=performance.now()+2000;
-    while(!row.controller.signal.aborted&&feeds.get(row.key)===row&&row.viewers.size===1){
-      const viewer=row.viewers.values().next().value;
-      if(viewer.destroyed||viewer.writableEnded||viewer.writableLength+bytes<=maxViewerQueueBytes)return;
-      if(performance.now()>=deadline)return;
-      await sleep(10);
+  async function paceSoleViewer(row,bytes,deadline){
+    const started=performance.now();
+    let exhausted=false;
+    try{
+      while(!row.controller.signal.aborted&&feeds.get(row.key)===row&&row.viewers.size===1){
+        const viewer=row.viewers.values().next().value;
+        if(viewer.destroyed||viewer.writableEnded||viewer.writableLength+bytes<=maxViewerQueueBytes)return;
+        const remaining=deadline-performance.now();
+        if(remaining<=0){exhausted=true;return;}
+        await sleep(Math.min(10,remaining));
+      }
+    }finally{
+      const elapsed=Math.max(0,performance.now()-started);
+      counters.viewerPaceWaits++;
+      counters.viewerPaceWaitMs+=elapsed;
+      counters.maxViewerPaceWaitMs=Math.max(counters.maxViewerPaceWaitMs,elapsed);
+      row.viewerPaceWaitMs=(row.viewerPaceWaitMs||0)+elapsed;
+      if(exhausted)counters.viewerPaceBudgetExhausted++;
     }
   }
   // Copy slices so the bootstrap cache cannot retain an oversized backing buffer.
   async function deliverBurst(row,chunk){
     counters.maxInputChunkBytes=Math.max(counters.maxInputChunkBytes,chunk.length);
     const sliceBytes=128*1024;
+    // Share one pacing budget across an entire upstream chunk. Previously
+    // every slice could wait another two seconds, delaying the live reader.
+    let paceDeadline=null;
     for(let offset=0;offset<chunk.length;offset+=sliceBytes){
       if(row.controller.signal.aborted||feeds.get(row.key)!==row)return;
       const size=Math.min(sliceBytes,chunk.length-offset);
-      if(row.viewers.size===1&&row.viewers.values().next().value.writableLength+size>maxViewerQueueBytes)
-        await paceSoleViewer(row,size);
+      if(row.viewers.size===1&&row.viewers.values().next().value.writableLength+size>maxViewerQueueBytes){
+        paceDeadline??=performance.now()+2000;
+        await paceSoleViewer(row,size,paceDeadline);
+      }
       if(row.controller.signal.aborted||feeds.get(row.key)!==row)return;
       deliver(row,chunk.length<=sliceBytes?chunk:Buffer.from(chunk.subarray(offset,offset+size)));
       if(offset+size<chunk.length)await yieldIo();
@@ -791,6 +808,7 @@ export function createLiveFanout({
       lastFailureReason:row.lastFailureReason??null,
       lastUpstreamMediaDurationMs:row.lastUpstreamMediaDurationMs??null,
       lastRetryDelayMs:row.lastRetryDelayMs??null,
+      viewerPaceWaitMs:Math.round(row.viewerPaceWaitMs||0),
       lastMediaAgeMs:row.lastMediaAt===null?null:Math.max(0,clock()-row.lastMediaAt),
       activeForMs:row.startedAt===null?null:Math.max(0,clock()-row.startedAt),
       trackInspectedAt:row.trackInspectedAt,
