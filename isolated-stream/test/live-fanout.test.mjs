@@ -1310,6 +1310,12 @@ test('sole-viewer pacing shares its deadline across slices of a live burst',{tim
   assert.equal(stats.viewerPaceBudgetExhausted,1);
   assert.ok(stats.viewerPaceWaitMs<2900,'both slices share one two-second pacing budget');
   assert.equal(stats.slowViewerDisconnects,1);
+  const incident=stats.events.find(e=>e.kind==='slow_viewer_disconnect');
+  assert.ok(incident);
+  assert.equal(incident.queuedBytes,512*1024);
+  assert.equal(incident.incomingBytes,128*1024);
+  assert.equal(incident.viewers,1);
+  assert.ok(Number.isFinite(incident.maxLocalDeliveryDelayMs));
  }finally{broker.close()}
 });
 
