@@ -2,7 +2,19 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import {once} from 'node:events';
-import {createLiveFanout} from '../src/live-fanout.mjs';
+import {createLiveFanout,relayRetryDelayMs} from '../src/live-fanout.mjs';
+
+test('concurrent feed retries are staggered and remain bounded',()=>{
+  assert.equal(relayRetryDelayMs(1,1,1),250);
+  assert.equal(relayRetryDelayMs(2,1,1),500);
+  assert.notEqual(relayRetryDelayMs(1,1,2),relayRetryDelayMs(1,2,2));
+  for(let channel=1;channel<=64;channel++){
+    const delays=[1,2,3,4,5].map(attempt=>relayRetryDelayMs(attempt,channel,2));
+    assert.ok(delays[0]>=250&&delays[0]<=400);
+    assert.ok(delays.every(delay=>delay<=2000));
+    assert.ok(delays.every((delay,i)=>i===0||delay>=delays[i-1]));
+  }
+});
 
 const SOURCE='https://licensed.example/live/a/b/channel.ts';
 const packet=Buffer.alloc(188*3,0x11);
