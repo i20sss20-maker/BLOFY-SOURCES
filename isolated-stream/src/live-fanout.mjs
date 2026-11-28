@@ -6,6 +6,7 @@ import {setTimeout as sleep,setImmediate as yieldIo} from 'node:timers/promises'
 import {assertPublicMediaUrl} from './relay-guard.mjs';
 import {createTsAudioInspector} from './ts-audio-inspector.mjs';
 import {createTsClockProbe} from './ts-clock-probe.mjs';
+import {createTsReconnectDiscontinuity} from './ts-reconnect-discontinuity.mjs';
 import {createRelayIngressHold} from './engine-ingress-hold.mjs';
 
 // Keep retry storms from synchronizing independent licensed feeds. A single
@@ -29,7 +30,7 @@ export function createLiveFanout({
   providerCooldownMs=2000,maxProviderCooldownMs=30000,
   reconnectOnUpstreamEnd=false,maxReconnectAttempts=3,
   initialTransientRetries=0,redirectSourceOrigin='',onEvent=()=>{},
-  lateJoinReplayBytes=256*1024,lateJoinReplayAgeMs=3000,
+  lateJoinReplayBytes=256*1024,lateJoinReplayAgeMs=3000,reconnectDiscontinuity=false,
   maxViewerQueueBytes=2*1024*1024,acquireIngressHold=createRelayIngressHold()
 }={}){
   if(!Number.isInteger(maxFeeds)||maxFeeds<1||maxFeeds>64||
@@ -132,7 +133,7 @@ export function createLiveFanout({
     maxInputChunkBytes:0,maxQueuedAtSlowDisconnectBytes:0,
     initialRetries:0,reconnectRecovered:0,sourceOutages:0,
     lateJoinReplays:0,lateJoinReplayBytes:0,
-    viewerPaceWaits:0,viewerPaceWaitMs:0,maxViewerPaceWaitMs:0,viewerPaceBudgetExhausted:0,staleBootstrapChunksSkipped:0};
+    viewerPaceWaits:0,viewerPaceWaitMs:0,maxViewerPaceWaitMs:0,viewerPaceBudgetExhausted:0,staleBootstrapChunksSkipped:0,reconnectDiscontinuityMarkedPids:0,reconnectDiscontinuityInsertedPackets:0,discardedPartialTsBytes:0};
   // Fixed allowlist of diagnostic categories. Never report upstream URL,
   // username/password, IP, ticket or exception message in public metrics.
   const failureReasons=Object.create(null);
@@ -279,9 +280,6 @@ export function createLiveFanout({
     }
     // Aggregate-only bandwidth accounting: counts upstream bytes once,
     // outbound bytes as queued writes (not verified network delivery).
-    counters.sourceBytesReceived+=chunk.length;
-    // Read-only PCR evidence, isolated from the delivery path on failure.
-    if(row.clockProbe){try{row.clockProbe.push(chunk)}catch{row.clockProbe=null}}
     rememberRecent(row,chunk,receivedAt);
     for(const viewer of [...row.viewers]){
       if(viewer.destroyed||viewer.writableEnded){row.viewers.delete(viewer);continue;}
@@ -332,6 +330,16 @@ export function createLiveFanout({
   async function deliverBurst(row,chunk,receivedAt){
     row.lastUpstreamReadAt=receivedAt;
     counters.maxInputChunkBytes=Math.max(counters.maxInputChunkBytes,chunk.length);
+    counters.sourceBytesReceived+=chunk.length;
+    // Observe the original source clock, before optional discontinuity signalling.
+    if(row.clockProbe){try{row.clockProbe.push(chunk)}catch{row.clockProbe=null}}
+    if(row.discontinuity){
+      const before=row.discontinuity.summary();
+      chunk=row.discontinuity.push(chunk);
+      const after=row.discontinuity.summary();
+      counters.reconnectDiscontinuityMarkedPids+=after.markedPids-before.markedPids;
+      counters.reconnectDiscontinuityInsertedPackets+=after.insertedPackets-before.insertedPackets;
+    }
     const sliceBytes=128*1024;
     // Share one pacing budget across an entire upstream chunk. Previously
     // every slice could wait another two seconds, delaying the live reader.
@@ -515,6 +523,7 @@ export function createLiveFanout({
           counters.upstreamSessionsOpened++;
           row.sourceStarts++;
           row.clockProbe?.beginSession();
+          if(reconnectDiscontinuity===true)row.discontinuity=createTsReconnectDiscontinuity({mark:everDelivered});
           // Every accepted upstream session may have a different MPEG-TS
           // program/codec after a permitted reconnect. Evidence is scoped
           // to current publisher only, not the previously connected origin.
@@ -607,6 +616,11 @@ export function createLiveFanout({
             }
           }
         }finally{
+          if(row.discontinuity){
+            row.discontinuity.finish();
+            counters.discardedPartialTsBytes+=row.discontinuity.summary().discardedPartialBytes;
+            row.discontinuity=null;
+          }
           // Do NOT abort before cancel: with native Node fetch that can reject
           // cancel() with AbortError and falsely reserve a provider slot forever.
           const cleanup=await releaseUpstream(reader,response,{
