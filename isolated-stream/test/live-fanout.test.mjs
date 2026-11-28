@@ -1337,3 +1337,74 @@ test('a locally delayed upstream chunk is never cached as fresh for a late viewe
   assert.equal(stats.channels[0].lastMediaAgeMs,0);
  }finally{broker.close()}
 });
+
+test('virtual 24-hour two-channel soak isolates repeated clean EOF and preserves live viewers',{timeout:15000},async()=>{
+ let now=1000;
+ const writers={},starts={a:0,b:0};
+ const scopes={a:'550e8400-e29b-41d4-a716-446655440000',b:'550e8400-e29b-41d4-a716-446655440001'};
+ const broker=createLiveFanout({
+  clock:()=>now,maxFeeds:4,reconnectOnUpstreamEnd:true,
+  lookup:async()=>[{address:'8.8.8.8',family:4}],
+  acquireIngressHold:async()=>({ok:true,close:async()=>true}),
+  fetchImpl:async url=>{
+   const key=url.pathname.endsWith('/a.ts')?'a':'b';
+   starts[key]++;
+   return new Response(new ReadableStream({start(c){writers[key]=c}}),
+    {headers:{'content-type':'video/mp2t'}});
+  }
+ });
+ class Viewer extends EventEmitter{
+  headersSent=false;destroyed=false;writableEnded=false;writableLength=0;
+  writes=0;lastMark=null;
+  writeHead(status){assert.equal(status,200);this.headersSent=true}
+  write(bytes){this.writes++;this.lastMark=bytes[1];return true}
+  destroy(){this.destroyed=true;this.emit('close')}
+  end(){this.writableEnded=true;this.emit('close')}
+ }
+ const viewers={a:new Viewer(),b:new Viewer()};
+ const until=async fn=>{
+  const deadline=performance.now()+4000;
+  while(!fn()&&performance.now()<deadline)await new Promise(r=>setTimeout(r,5));
+  assert.ok(fn(),'expected bounded soak progress');
+ };
+ const send=(key,mark)=>{
+  const bytes=Buffer.from(packet);bytes[1]=mark;
+  writers[key].enqueue(bytes);
+ };
+ try{
+  for(const key of ['a','b'])await broker.handle({method:'GET'},viewers[key],
+   'https://licensed.example/live/account/'+key+'.ts',
+   {licensedSourceId:scopes[key],providerMaxConcurrentFeeds:1});
+  await until(()=>writers.a&&writers.b);
+  send('a',1);send('b',1);await until(()=>viewers.a.writes===1&&viewers.b.writes===1);
+  for(let hour=1;hour<=24;hour++){
+   now+=3600000;
+   const mark=hour+1;
+   if(hour%4===0){
+    // Send sustained media before the simulated EOF, preserving the
+    // existing retry budget and healthy channel.
+    send('a',mark);send('b',mark);
+    await until(()=>viewers.a.lastMark===mark&&viewers.b.lastMark===mark);
+    const old=writers.a;old.close();
+    const healthyWrites=viewers.b.writes;
+    send('b',100+hour);await until(()=>viewers.b.writes===healthyWrites+1);
+    await until(()=>writers.a!==old);
+    send('a',100+hour);await until(()=>viewers.a.lastMark===100+hour);
+   }else{
+    send('a',mark);send('b',mark);
+    await until(()=>viewers.a.lastMark===mark&&viewers.b.lastMark===mark);
+   }
+   const stats=broker.stats();
+   assert.equal(stats.viewers,2);assert.equal(stats.activeFeeds,2);
+   assert.equal(stats.slowViewerDisconnects,0);
+   assert.equal(stats.sourceReleaseStalls,0);
+   assert.ok(stats.bufferedBootstrapBytes<=2*stats.lateJoinReplayLimitBytes);
+  }
+  const stats=broker.stats();
+  assert.deepEqual(starts,{a:7,b:1});
+  assert.equal(stats.reconnectRecovered,6);
+  assert.equal(stats.reconnectExhaustions,0);
+  assert.equal(viewers.a.writes,31);assert.equal(viewers.b.writes,31);
+  assert.ok(Object.values(viewers).every(v=>!v.destroyed&&!v.writableEnded));
+ }finally{broker.close()}
+});
