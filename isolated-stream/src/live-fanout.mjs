@@ -108,6 +108,8 @@ export function createLiveFanout({
       item.sourceStarts=row.sourceStarts;
       item.reconnects=row.reconnects;
       item.lastUpstreamMediaDurationMs=row.lastUpstreamMediaDurationMs??null;
+      item.previousSession=row.previousSession??null;
+      if(kind==='recovered')item.recoverySetup=row.recoverySetup??null;
       item.lastRetryDelayMs=kind==='recovered'?(row.lastRetryDelayMs??null):null;
       item.viewerPaceWaitMs=Math.round(row.viewerPaceWaitMs||0);
       item.maxLocalDeliveryDelayMs=row.maxLocalDeliveryDelayMs||0;
@@ -435,6 +437,8 @@ export function createLiveFanout({
       }
       while(!row.controller.signal.aborted&&row.viewers.size){
         let reader=null,response=null,retry=false,firstMediaAt=null,lastMediaAt=null;
+        let receivedBytes=0,declaredBytes=null,headersAt=null,firstBytesAt=null;
+        const attemptAt=clock();
         const attemptController=new AbortController();
         let releaseStarted=null;
         const beginRelease=()=>{
@@ -516,10 +520,20 @@ export function createLiveFanout({
           const contentType=String(response.headers.get('content-type')||'').toLowerCase();
           if(/^(text\/|application\/(?:json|xml))/.test(contentType))
             throw Error('provider_not_media');
+          headersAt=clock();
+          // Numeric framing evidence only; never log response headers or URLs.
+          const length=response.headers.get('content-length')||'';
+          if(/^[0-9]{1,16}$/.test(length)&&Number.isSafeInteger(Number(length))&&
+             !response.headers.get('transfer-encoding')&&
+             /^(?:identity)?$/i.test(response.headers.get('content-encoding')||''))
+            declaredBytes=Number(length);
           reader=response.body.getReader();
           const first=await nextChunk(reader,firstByteTimeoutMs,attemptController,stopAttempt);
           if(first.done||!first.value?.length||first.value[0]!==0x47)
             throw Error('provider_not_ts');
+          firstBytesAt=clock();receivedBytes+=first.value.length;
+          row.recoverySetup={headersMs:Math.max(0,headersAt-attemptAt),
+            firstBytesMs:Math.max(0,firstBytesAt-headersAt)};
           counters.upstreamSessionsOpened++;
           row.sourceStarts++;
           row.clockProbe?.beginSession();
@@ -562,6 +576,7 @@ export function createLiveFanout({
             }
             if(part.value?.length){
               lastMediaAt=clock();
+              receivedBytes+=part.value.length;
               await deliverBurst(row,Buffer.from(part.value),lastMediaAt);
               if(lastMediaAt-firstMediaAt>=8000)cooldowns.delete(row.key);
             }
@@ -573,6 +588,10 @@ export function createLiveFanout({
           const reason=allowedReasons.has(message)?message:'other_transport';
           failureReasons[reason]=(failureReasons[reason]||0)+1;
           row.lastFailureReason=reason;
+          row.previousSession={receivedBytes,declaredBytes,
+            endedAsDeclared:reason==='fanout_upstream_ended'&&declaredBytes!==null&&receivedBytes===declaredBytes,
+            headersMs:headersAt===null?null:Math.max(0,headersAt-attemptAt),
+            firstBytesMs:firstBytesAt===null||headersAt===null?null:Math.max(0,firstBytesAt-headersAt)};
           row.lastUpstreamMediaDurationMs=firstMediaAt===null||lastMediaAt===null
             ?null:Math.max(0,lastMediaAt-firstMediaAt);
           // A failed DNS resolution can be temporary, unlike an explicitly
@@ -855,6 +874,7 @@ export function createLiveFanout({
       channel:row.channelNumber,state:row.state,viewers:row.viewers.size,
       sourceStarts:row.sourceStarts,reconnects:row.reconnects,
       lastFailureReason:row.lastFailureReason??null,
+      previousSession:row.previousSession??null,recoverySetup:row.recoverySetup??null,
       lastUpstreamMediaDurationMs:row.lastUpstreamMediaDurationMs??null,
       lastRetryDelayMs:row.lastRetryDelayMs??null,
       viewerPaceWaitMs:Math.round(row.viewerPaceWaitMs||0),

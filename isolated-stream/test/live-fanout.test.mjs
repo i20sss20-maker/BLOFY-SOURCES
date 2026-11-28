@@ -1451,3 +1451,34 @@ test('opt-in TS reconnect sends discontinuity before new payload and keeps raw P
    calls++;return new Response(new ReadableStream({start(c){if(calls===1){writer=c;c.enqueue(before)}else c.enqueue(after)}}));
  }});
 });
+
+test('source EOF diagnostics distinguish a finite declared body from unknown framing and expose only numeric setup phases',{timeout:6000},async()=>{
+ let calls=0;
+ await service(async(base,broker)=>{
+  const response=await fetch(base+'/live',{signal:AbortSignal.timeout(5000)});
+  const reader=response.body.getReader();
+  let evidence;
+  for(let n=0;n<200;n++){
+   evidence=broker.stats();
+   if(evidence.reconnectRecovered>=2)break;
+   await new Promise(r=>setTimeout(r,15));
+  }
+  assert.equal(evidence.reconnectRecovered,2);
+  const ended=evidence.events.filter(e=>e.kind==='reconnecting');
+  assert.equal(ended.length,2);
+  assert.equal(ended[1].previousSession.declaredBytes,packet.length);
+  assert.equal(ended[1].previousSession.receivedBytes,packet.length);
+  assert.equal(ended[1].previousSession.endedAsDeclared,true);
+  assert.equal(ended[0].previousSession.declaredBytes,null);
+  assert.equal(ended[0].previousSession.endedAsDeclared,false);
+  assert.ok(evidence.channels[0].recoverySetup.headersMs>=0);
+  assert.ok(evidence.channels[0].recoverySetup.firstBytesMs>=0);
+  assert.doesNotMatch(JSON.stringify(evidence.events),/licensed\.example|private-test-header/);
+  await reader.cancel();
+ },{reconnectOnUpstreamEnd:true,fetchImpl:async()=>{
+  calls++;
+  if(calls===1)return new Response(packet,{headers:{'content-length':String(packet.length),'x-secret':'private-test-header'}});
+  if(calls===2)return new Response(packet);
+  return new Response(new ReadableStream({start(c){c.enqueue(packet)}}));
+ }});
+});
