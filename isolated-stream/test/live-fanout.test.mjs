@@ -1303,3 +1303,37 @@ test('sole-viewer pacing shares its deadline across slices of a live burst',{tim
   assert.equal(stats.slowViewerDisconnects,1);
  }finally{broker.close()}
 });
+
+test('a locally delayed upstream chunk is never cached as fresh for a late viewer',{timeout:5000},async()=>{
+ let now=1000;
+ const broker=createLiveFanout({
+  clock:()=>now,lateJoinReplayAgeMs:100,maxViewerQueueBytes:512*1024,
+  lookup:async()=>[{address:'8.8.8.8',family:4}],
+  acquireIngressHold:async()=>({ok:true,close:async()=>true}),
+  fetchImpl:async()=>new Response(new ReadableStream({start(c){c.enqueue(packet)}}),
+   {headers:{'content-type':'video/mp2t'}})
+ });
+ class Viewer extends EventEmitter{
+  headersSent=false;destroyed=false;writableEnded=false;writes=0;reads=0;
+  writeHead(){this.headersSent=true}
+  get writableLength(){
+   if(this.reads++===0){now+=500;return 512*1024}
+   return 0;
+  }
+  write(){this.writes++;return true}
+  destroy(){this.destroyed=true;this.emit('close')}
+  end(){this.writableEnded=true;this.emit('close')}
+ }
+ const viewer=new Viewer();
+ try{
+  await broker.handle({method:'GET'},viewer,SOURCE);
+  for(let i=0;i<100&&viewer.writes===0;i++)await new Promise(r=>setTimeout(r,10));
+  const stats=broker.stats();
+  assert.equal(viewer.writes,1,'existing viewer still receives media');
+  assert.equal(stats.bufferedBootstrapBytes,0,'stale source bytes are not replayable');
+  assert.equal(stats.staleBootstrapChunksSkipped,1);
+  assert.equal(stats.channels[0].maxLocalDeliveryDelayMs,500);
+  assert.equal(stats.channels[0].lastUpstreamReadAgeMs,500);
+  assert.equal(stats.channels[0].lastMediaAgeMs,0);
+ }finally{broker.close()}
+});
