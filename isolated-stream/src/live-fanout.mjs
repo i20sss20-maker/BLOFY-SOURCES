@@ -5,6 +5,7 @@ import {createHash} from 'node:crypto';
 import {setTimeout as sleep,setImmediate as yieldIo} from 'node:timers/promises';
 import {assertPublicMediaUrl} from './relay-guard.mjs';
 import {createTsAudioInspector} from './ts-audio-inspector.mjs';
+import {createTsClockProbe} from './ts-clock-probe.mjs';
 import {createRelayIngressHold} from './engine-ingress-hold.mjs';
 
 // Keep retry storms from synchronizing independent licensed feeds. A single
@@ -250,6 +251,8 @@ export function createLiveFanout({
     // Aggregate-only bandwidth accounting: counts upstream bytes once,
     // outbound bytes as queued writes (not verified network delivery).
     counters.sourceBytesReceived+=chunk.length;
+    // Read-only PCR evidence, isolated from the delivery path on failure.
+    if(row.clockProbe){try{row.clockProbe.push(chunk)}catch{row.clockProbe=null}}
     rememberRecent(row,chunk);
     for(const viewer of [...row.viewers]){
       if(viewer.destroyed||viewer.writableEnded){row.viewers.delete(viewer);continue;}
@@ -480,6 +483,7 @@ export function createLiveFanout({
             throw Error('provider_not_ts');
           counters.upstreamSessionsOpened++;
           row.sourceStarts++;
+          row.clockProbe?.beginSession();
           // Every accepted upstream session may have a different MPEG-TS
           // program/codec after a permitted reconnect. Evidence is scoped
           // to current publisher only, not the previously connected origin.
@@ -757,7 +761,7 @@ export function createLiveFanout({
         channelNumber:++feedSequence,reconnects:0,sourceStarts:0,lastMediaAt:null,
         state:'starting',idleTimer:null,startedAt:null,admittedAt:clock(),providerRetryAfterMs:0,
         trackInspector:createTsAudioInspector(),trackInspectedAt:null,
-        trackBudgetComplete:false,recentChunks:[],recentBytes:0};
+        trackBudgetComplete:false,recentChunks:[],recentBytes:0,clockProbe:createTsClockProbe()};
       feeds.set(key,row);
     }
     if(row.idleTimer){clearTimeout(row.idleTimer);row.idleTimer=null;}
@@ -809,6 +813,7 @@ export function createLiveFanout({
       lastUpstreamMediaDurationMs:row.lastUpstreamMediaDurationMs??null,
       lastRetryDelayMs:row.lastRetryDelayMs??null,
       viewerPaceWaitMs:Math.round(row.viewerPaceWaitMs||0),
+      transportClock:row.clockProbe?.summary()??null,
       lastMediaAgeMs:row.lastMediaAt===null?null:Math.max(0,clock()-row.lastMediaAt),
       activeForMs:row.startedAt===null?null:Math.max(0,clock()-row.startedAt),
       trackInspectedAt:row.trackInspectedAt,
