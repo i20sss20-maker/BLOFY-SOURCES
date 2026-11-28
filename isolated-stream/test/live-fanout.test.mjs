@@ -1423,3 +1423,31 @@ test('virtual 24-hour two-channel soak isolates repeated clean EOF and preserves
   assert.ok(Object.values(viewers).every(v=>!v.destroyed&&!v.writableEnded));
  }finally{broker.close()}
 });
+
+test('opt-in TS reconnect sends discontinuity before new payload and keeps raw PCR rollback evidence',{timeout:6000},async()=>{
+ const make=(ticks,cc)=>{
+  const b=Buffer.alloc(188,0x55);b[0]=0x47;b[1]=1;b[2]=0;b[3]=0x30|cc;b[4]=7;b[5]=0x10;
+  b[6]=Math.floor(ticks/2**25)&255;b[7]=Math.floor(ticks/2**17)&255;
+  b[8]=Math.floor(ticks/2**9)&255;b[9]=Math.floor(ticks/2)&255;b[10]=(ticks%2)*128|0x7e;b[11]=0;
+  return b;
+ };
+ const before=Buffer.concat([make(900000,0),make(990000,1)]);
+ const after=Buffer.concat([make(90000,0),make(180000,1)]);
+ let writer,calls=0;
+ await service(async(base,fanout)=>{
+  const response=await fetch(base+'/live'),reader=response.body.getReader();
+  const readBytes=async n=>{const chunks=[];let size=0;while(size<n){const v=await reader.read();assert.equal(v.done,false);chunks.push(Buffer.from(v.value));size+=v.value.length}return Buffer.concat(chunks)};
+  assert.deepEqual(await readBytes(before.length),before);
+  writer.close();
+  const expected=Buffer.from(after);expected[5]|=128;
+  assert.deepEqual(await readBytes(after.length),expected);
+  const stats=fanout.stats();
+  assert.equal(stats.reconnectDiscontinuityMarkedPids,1);
+  assert.equal(stats.channels[0].transportClock.backwardAcross,1);
+  assert.equal(stats.channels[0].transportClock.signalledDiscontinuities,0);
+  assert.equal(calls,2);
+  await reader.cancel();
+ },{reconnectOnUpstreamEnd:true,reconnectDiscontinuity:true,fetchImpl:async()=>{
+   calls++;return new Response(new ReadableStream({start(c){if(calls===1){writer=c;c.enqueue(before)}else c.enqueue(after)}}));
+ }});
+});
