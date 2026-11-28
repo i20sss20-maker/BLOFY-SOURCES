@@ -90,10 +90,16 @@ export function createLiveFanout({
     return {samples:values.length,p50Ms:percentile(0.5),p95Ms:percentile(0.95),
       maxMs:values.length?values[values.length-1]:null};
   }
-  function event(row,kind,reason=''){
-    const knownKinds=new Set(['connected','reconnecting','recovered','failed','idle']);
+  function event(row,kind,reason='',details=null){
+    const knownKinds=new Set(['connected','reconnecting','recovered','failed','idle','slow_viewer_disconnect']);
     if(!knownKinds.has(kind))return;
     const item={channel:row.channelNumber,kind,at:clock()};
+    if(kind==='slow_viewer_disconnect'&&details){
+      item.queuedBytes=details.queuedBytes;
+      item.incomingBytes=details.incomingBytes;
+      item.viewers=row.viewers.size;
+      item.maxLocalDeliveryDelayMs=row.maxLocalDeliveryDelayMs||0;
+    }
     if(allowedReasons.has(reason))item.reason=reason;
     // Retain a bounded diagnostic snapshot even after a channel goes idle.
     // Only numeric transport evidence; never the source URL or viewer identity.
@@ -233,7 +239,7 @@ export function createLiveFanout({
       if(viewer.writableLength+chunk.length>maxViewerQueueBytes){
         counters.slowViewerDisconnects++;
         counters.maxQueuedAtSlowDisconnectBytes=Math.max(counters.maxQueuedAtSlowDisconnectBytes,viewer.writableLength);
-        event(row,'slow_viewer_disconnect');
+        event(row,'slow_viewer_disconnect','',{queuedBytes:viewer.writableLength,incomingBytes:chunk.length});
         if(!viewer.destroyed)viewer.destroy();
         return;
       }
@@ -283,7 +289,7 @@ export function createLiveFanout({
       if(viewer.writableLength+chunk.length>maxViewerQueueBytes){
         counters.slowViewerDisconnects++;
         counters.maxQueuedAtSlowDisconnectBytes=Math.max(counters.maxQueuedAtSlowDisconnectBytes,viewer.writableLength);
-        event(row,'slow_viewer_disconnect');
+        event(row,'slow_viewer_disconnect','',{queuedBytes:viewer.writableLength,incomingBytes:chunk.length});
         row.viewers.delete(viewer);
         if(!viewer.destroyed)viewer.destroy();
         continue;
