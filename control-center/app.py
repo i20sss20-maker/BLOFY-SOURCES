@@ -66,6 +66,13 @@ except (OSError,subprocess.SubprocessError):pass
 failed=safe_run("systemctl","--failed","--no-legend","--plain","--no-pager")
 if failed is not None:security["failedUnits"]=len([line for line in failed.splitlines() if line.strip()])
 out["security"]=security
+# Report configuration only, not proof of current owner or failover readiness.
+flag_names=("BLOFY_RELAY_ENGINE_OWNERSHIP","BLOFY_RELAY_INGRESS_FENCE","BLOFY_RELAY_INGRESS_HOLDS","BLOFY_RELAY_RUNTIME_LEASE","BLOFY_RELAY_TS_DISCONTINUITY","BLOFY_RELAY_VOD_SAFE_RESUME")
+out["relayFlags"]={k:env.get(k)=="1" for k in flag_names}
+out["handoff"]={k:d.get(k) for k in ("pendingIngressHolds","unconfirmedIngressReleases","activeTickets")}
+out["handoff"]["pendingSourceHandoffs"]=f.get("pendingSourceHandoffs")
+out["handoff"]["runtimeLease"]={k:(d.get("runtimeLease") or {}).get(k) for k in ("enabled","configured","permitted","revoked")}
+# No replication queries, promotion, routing changes or service restarts here.
 # OS-wide TCP counters are cumulative, not a per-channel diagnosis.
 out["tcp"]={}
 try:
