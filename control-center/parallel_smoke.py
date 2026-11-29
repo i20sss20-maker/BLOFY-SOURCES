@@ -33,7 +33,7 @@ async def main():
             accounts=[{"id":"test-01","mode":"code","code":"12345678"},
               {"id":"test-02","mode":"xtream","host":"https://y.blofyplayer.com","username":"fixture","password":"fixture-pass"},
               {"id":"test-03","mode":"code","code":"12345679"},
-              {"id":"test-04","mode":"xtream","host":"https://y.blofyplayer.com","username":"fixture2","password":"fixture-pass"}]
+              {"id":"test-04","mode":"m3u","url":"https://y.blofyplayer.com:443/get.php?username=fixture2&password=fixture-pass"}]
             report={"completed":False}
             await run_parallel(fixture,accounts,"a"*64,5,report,lambda:None,login_spacing=0)
             assert report["completed"] and report["pictureObserved"]==4,report
