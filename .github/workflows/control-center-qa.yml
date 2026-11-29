@@ -23,6 +23,6 @@ jobs:
           python -c 'import re,pathlib; s=pathlib.Path("control-center/index.html").read_text(); pathlib.Path("/tmp/control-center.js").write_text(re.search(r"<script[^>]*>(.*?)</script>",s,re.S).group(1))'
           node --check /tmp/control-center.js
       - run: python -c 'import sys,json; sys.path.insert(0,"control-center"); from synthetic_lab import run_synthetic; r=run_synthetic(); print(json.dumps(r)); assert r["status"]=="pass"'
-      - run: python -m pip install playwright==1.56.1
+      - run: python -m pip install playwright==1.56.0
       - run: python -m playwright install --with-deps chromium
       - run: python control-center/browser_smoke.py
