@@ -32,6 +32,9 @@ class LocalDashboardTests(unittest.TestCase):
         finally:
             c.close()
 
+    def test_remote_collector_compiles(self):
+        compile(app.REMOTE,"remote-collector","exec")
+
     def test_dashboard_headers(self):
         status,headers,body=self.get("/")
         self.assertEqual(status,200)
