@@ -1,7 +1,9 @@
 // Fixed private engine locator. Never accept client-supplied upstream URLs.
-export function normalizePrivateRestreamOrigin(input) {
+export function normalizePrivateRestreamOrigin(input, {allowLocalStage=false}={}) {
   const raw = String(input || '').trim();
   if (!raw) return null;
+  // Explicit stage opt-in, one pinned loopback HLS peer only.
+  if(allowLocalStage===true && raw==='http://127.0.0.1:8888') return raw;
   const url = new URL(raw);
   if (url.protocol !== 'http:' || !/^[a-z0-9-]+\.railway\.internal$/i.test(url.hostname) ||
       !/^\d{2,5}$/.test(url.port) || Number(url.port) < 1024 ||
