@@ -1,12 +1,16 @@
 // Authenticated STREAM -> authoritative BLOFY PLAYER bridge.
-// Only HTTPS, a fixed Railway deployment host, and enumerated operations.
+// Fixed HTTPS production host or explicitly selected isolated loopback peer; enumerated operations only.
 // Source credentials are NEVER persisted in STREAM or sent in browser URLs.
-const ORIGIN='https://blofy-activation-portal-production.up.railway.app';
+const DEFAULT_ORIGIN='https://blofy-activation-portal-production.up.railway.app';
+const STAGE_ORIGIN='http://127.0.0.1:18083';
 const ROOT='/internal/blofy-stream';
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const sourceActions=new Set(['test','sync','probe','pause','resume','publish','unpublish','cancel-sync']);
 const accountActions=new Set(['enable','disable']);
-export function createUnifiedPortalClient({secret='',fetchImpl=fetch,timeoutMs=13500}={}){
+export function createUnifiedPortalClient({secret='',fetchImpl=fetch,timeoutMs=13500,origin=DEFAULT_ORIGIN}={}){
+  // No request-controlled destinations, DNS aliases, redirects or arbitrary private IPs.
+  if(origin!==DEFAULT_ORIGIN&&origin!==STAGE_ORIGIN)throw new Error('unified_bridge_invalid_configured_origin');
+  const ORIGIN=origin;
   const configured=typeof secret==='string'&&secret.length>=40;
   async function call(path,{method='GET',body}={}){
     if(!configured)return {status:503,body:{ok:false,code:'unified_bridge_not_configured'}};
