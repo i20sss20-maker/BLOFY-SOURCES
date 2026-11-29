@@ -89,6 +89,8 @@ export function createStreamServer({
   diagnosticAllowedOrigin='',
   fetchImpl=fetch,
   runBootCanary=false,
+  unifiedSecret=process.env.BLOFY_STREAM_UNIFIED_BRIDGE_KEY||'',
+  unifiedOrigin=process.env.BLOFY_STREAM_UNIFIED_ORIGIN||undefined,
   port=3000,
   log=console
 }={}){
@@ -133,8 +135,7 @@ export function createStreamServer({
     }finally{checking=false;}
   }
   const unifiedPortal=createUnifiedPortalClient({
-    secret:process.env.BLOFY_STREAM_UNIFIED_BRIDGE_KEY||'',
-    origin:process.env.BLOFY_STREAM_UNIFIED_ORIGIN||undefined,fetchImpl
+    secret:unifiedSecret,origin:unifiedOrigin,fetchImpl
   });
   const sharedReadiness=createSharedLiveReadiness({
     portal:unifiedPortal,sourceName:'saleh',search:'V SPORT',
@@ -197,7 +198,7 @@ export function createStreamServer({
     adminToken,operatorProxyToken,engineOrigin:cfg.origin,fetchImpl,
     controlUsername:process.env.BLOFY_STREAM_MEDIAMTX_CONTROL_USER||'',
     controlPassword:process.env.BLOFY_STREAM_MEDIAMTX_CONTROL_PASSWORD||'',
-    unifiedSecret:process.env.BLOFY_STREAM_UNIFIED_BRIDGE_KEY||'',
+    unifiedSecret,unifiedOrigin,
     edgeObservabilityKey:process.env.BLOFY_STREAM_EDGE_OBSERVABILITY_KEY||'',
     playbackGroqApiKey:process.env.BLOFY_STREAM_GROQ_API_KEY||'',
     getSmokeState:()=>({
