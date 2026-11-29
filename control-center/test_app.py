@@ -2,7 +2,7 @@ import http.client
 import json
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 import app
 
 class LocalDashboardTests(unittest.TestCase):
@@ -10,7 +10,11 @@ class LocalDashboardTests(unittest.TestCase):
         self.token = "a"*48
         self.server = app.http.server.ThreadingHTTPServer(("127.0.0.1",0), app.http.server.BaseHTTPRequestHandler)
         self.port = self.server.server_port
-        self.server.RequestHandlerClass = app.make_handler("unused",self.token,self.port)
+        self.browser=Mock()
+        self.browser.start.return_value={"status":"opening"}
+        self.browser.status.return_value={"status":"running","videos":[]}
+        self.browser.stop.return_value={"status":"stopping"}
+        self.server.RequestHandlerClass = app.make_handler("unused",self.token,self.port,self.browser)
         self.thread = threading.Thread(target=self.server.serve_forever,daemon=True)
         self.thread.start()
 
@@ -61,5 +65,19 @@ class LocalDashboardTests(unittest.TestCase):
         self.assertEqual(status,200)
         self.assertEqual(json.loads(body),{"status":"pass"})
         runner.assert_called_once_with()
+
+    def test_browser_controls_are_authenticated_and_bodyless(self):
+        headers={"X-Blofy-Local":self.token}
+        self.assertEqual(self.get("/api/browser-start",method="POST")[0],403)
+        self.assertEqual(self.get("/api/browser-status")[0],403)
+        self.assertEqual(self.get("/api/browser-start",headers,"POST",b"{}")[0],400)
+        self.browser.start.assert_not_called()
+        self.browser.status.assert_not_called()
+        self.assertEqual(json.loads(self.get("/api/browser-start",headers,"POST")[2]),{"status":"opening"})
+        self.assertEqual(json.loads(self.get("/api/browser-status",headers)[2]),{"status":"running","videos":[]})
+        self.assertEqual(json.loads(self.get("/api/browser-stop",headers,"POST")[2]),{"status":"stopping"})
+        self.browser.start.assert_called_once_with()
+        self.browser.status.assert_called_once_with()
+        self.browser.stop.assert_called_once_with()
 
 if __name__=="__main__": unittest.main()
