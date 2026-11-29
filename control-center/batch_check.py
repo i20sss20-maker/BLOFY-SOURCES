@@ -18,13 +18,13 @@ from browser_qoe import ProgressTracker
 
 ORIGIN="https://tv.blofyplayer.com"
 BLOFY_HOST="https://x.blofyplayer.com"
-MAX_ACCOUNTS=15
+MAX_ACCOUNTS=30
 DEFAULT_HOME=Path(os.environ.get("LOCALAPPDATA",str(Path.home())))/"BLOFY-Control"
 
 def load_accounts(path):
     if path.stat().st_size>131072:raise ValueError("Account file too large")
     data=json.loads(path.read_text(encoding="utf-8-sig"))
-    if not isinstance(data,list) or len(data)>MAX_ACCOUNTS:raise ValueError("Expected a JSON list of at most 15 entries")
+    if not isinstance(data,list) or len(data)>MAX_ACCOUNTS:raise ValueError("Expected a JSON list of at most 30 entries")
     items=[]
     for i,row in enumerate(data,1):
         if not isinstance(row,dict):raise ValueError("Invalid account entry "+str(i))
@@ -77,7 +77,7 @@ def media_request(url):
     if not same_origin(url):return False
     return urlsplit(url).path.startswith(("/api/media/","/api/hls/","/api/vod/","/api/external/live"))
 
-def run_account(browser,account,key,seconds):
+def run_account(browser,account,key,seconds,observe=None):
     row={"id":account["id"],"mode":account["mode"],"result":"inconclusive","loginHttp":None,"logoutConfirmed":False,"firstPictureFromLiveNavigationMs":None,"mediaHttp":{},"mediaRequestFailures":0,"samples":0,"maxNoFrameProgressMs":0,"maxWaitingMs":0,"maxBackwardPositionEvents":0,"maxDroppedFrames":None}
     http_counts=Counter()
     context=None
@@ -96,7 +96,7 @@ def run_account(browser,account,key,seconds):
             request=route.request
             if request.is_navigation_request() and not same_origin(request.url):
                 route.abort()
-            else:route.continue_()
+            else:route.fallback()
         page.route("**/*",restrict)
         def response_seen(r):
             if media_request(r.url):http_counts[str(r.status)]+=1
@@ -146,8 +146,7 @@ def run_account(browser,account,key,seconds):
         if account.get("channel_id"):
             channel=page.locator('[data-channel="'+account["channel_id"]+'"]:visible').first
             if not channel.count():
-                row["result"]="requested_channel_not_visible"
-                return row,False
+                raise LookupError("requested channel not visible")
             if "selected" not in (channel.get_attribute("class") or "").split():
                 channel.click()
                 start=time.monotonic()
@@ -170,9 +169,13 @@ def run_account(browser,account,key,seconds):
                 n=v.get("droppedFrames")
                 if type(n) is int:row["maxDroppedFrames"]=max(row["maxDroppedFrames"] or 0,n)
             page.wait_for_timeout(1000)
+        if observe is not None:
+            row["serversDuring"]=observe()
         row["result"]="video_error" if video_error else "no_picture_evidence" if not first else "playback_warning" if row["maxNoFrameProgressMs"]>=2000 or row["maxBackwardPositionEvents"] or row["maxWaitingMs"]>=2000 else "picture_observed"
     except KeyboardInterrupt:
         raise
+    except LookupError:
+        row["result"]="requested_channel_not_visible"
     except Exception:
         # Exception messages and Playwright traces may contain credentials.
         row["result"]="failed_"+phase
@@ -242,7 +245,17 @@ def main():
                 try:
                     for index,account in enumerate(accounts):
                         print(f'{index+1}/{len(accounts)} {account["id"]} {account["mode"]}',flush=True)
-                        row,proceed=run_account(browser,account,key,args.seconds)
+                        before=scan_servers(args.key) if not args.skip_servers else None
+                        row,proceed=run_account(browser,account,key,args.seconds,
+                            observe=None if args.skip_servers else lambda:scan_servers(args.key))
+                        during=row.pop("serversDuring",None)
+                        if before is not None and during is not None:
+                            row["serverObservation"]={name:{
+                                "feedsBefore":(before.get(name,{}).get("metrics") or {}).get("activeFeeds"),
+                                "feedsDuring":(data.get("metrics") or {}).get("activeFeeds"),
+                                "viewersDuring":(data.get("metrics") or {}).get("viewers"),
+                                "diagnosis":diagnose(before.get(name),data)
+                            } for name,data in during.items()}
                         report["accounts"].append(row)
                         save_report(path,report)
                         print(row["result"]+" | logout="+str(row["logoutConfirmed"]),flush=True)
