@@ -13,16 +13,21 @@ import sys
 import tempfile
 import threading
 import time
+from browser_qoe import ProgressTracker
 
 WEB_URL="https://tv.blofyplayer.com/"
 MAX_SECONDS=300
-VIDEO_SAMPLE=r"""() => Array.from(document.querySelectorAll('video')).slice(0,8).map(v=>{
+VIDEO_SAMPLE=r"""() => {
+ const key=Symbol.for('blofy.qa.anonymous.video.ids');
+ const ids=window[key]??(window[key]={map:new WeakMap(),seq:0,epoch:crypto.randomUUID()});
+ return Array.from(document.querySelectorAll('video')).slice(0,8).map(v=>{
+ if(!ids.map.has(v))ids.map.set(v,++ids.seq);
  const q=v.getVideoPlaybackQuality?.();
- return {paused:v.paused,ended:v.ended,seeking:v.seeking,readyState:v.readyState,
+ return {sampleId:ids.epoch+":"+ids.map.get(v),paused:v.paused,ended:v.ended,seeking:v.seeking,readyState:v.readyState,
   currentTime:Number.isFinite(v.currentTime)?v.currentTime:null,
   width:v.videoWidth,height:v.videoHeight,error:v.error?.code??null,
   totalFrames:q?.totalVideoFrames??null,droppedFrames:q?.droppedVideoFrames??null};
-})"""
+})}"""
 
 def write_state(folder,data):
     path=folder/"state.json"
@@ -46,6 +51,7 @@ def worker(folder):
                 write_state(folder,{"status":"opening","secondsRemaining":MAX_SECONDS})
                 page.goto(WEB_URL,wait_until="domcontentloaded",timeout=20000)
                 page.set_default_timeout(3000)
+                tracker=ProgressTracker()
                 while time.monotonic()<deadline and not (folder/"stop").exists() and not page.is_closed():
                     # Do not inspect fields, credentials, page text, media URLs,
                     # cookies, network headers, source names or customer IDs.
@@ -55,7 +61,7 @@ def worker(folder):
                     if u.scheme=="https" and u.netloc=="tv.blofyplayer.com":
                         try:rows=page.evaluate(VIDEO_SAMPLE)
                         except Exception:pass  # navigation may replace the document
-                    write_state(folder,{"status":"running","secondsRemaining":max(0,int(deadline-time.monotonic())),"videos":rows})
+                    write_state(folder,{"status":"running","secondsRemaining":max(0,int(deadline-time.monotonic())),"videos":tracker.sample(rows,time.monotonic())})
                     page.wait_for_timeout(1000)
                 context.close()
                 write_state(folder,{"status":"stopped"})
