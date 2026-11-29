@@ -58,8 +58,8 @@ with sync_playwright() as p:
     browser=p.chromium.launch()
     try:
         accounts=[{"id":"test-01","mode":"code","code":"12345678","channel_id":"123"},
-                  {"id":"test-02","mode":"xtream","host":"https://x.blofyplayer.com","username":"fixture","password":"fixture-pass"},
-                  {"id":"test-03","mode":"m3u","url":"https://x.blofyplayer.com/get.php?username=fixture&password=fixture-pass"}]
+                  {"id":"test-02","mode":"xtream","host":"https://y.blofyplayer.com","username":"fixture","password":"fixture-pass"},
+                  {"id":"test-03","mode":"m3u","url":"https://y.blofyplayer.com/get.php?username=fixture&password=fixture-pass"}]
         for account in accounts:
             fixture=Fixture(browser)
             row,proceed=run_account(fixture,account,"a"*64,3)
