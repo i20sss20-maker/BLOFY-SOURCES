@@ -850,7 +850,25 @@ export function createLiveFanout({
     // arrive. This keeps reported cache occupancy honest during stalls.
     const now=clock();
     for(const row of feeds.values())pruneRecent(row,now);
-    return {activeFeeds:feeds.size,
+    // Anonymous source groups expose the issuer's effective local quota,
+    // not the real provider contract. Never serialize source IDs or URLs.
+    const scopeRows=new Map();
+    let unscopedFeeds=0;
+    for(const row of feeds.values()){
+      if(!row.licensedSourceId){unscopedFeeds++;continue;}
+      let group=scopeRows.get(row.licensedSourceId);
+      if(!group){
+        group={declaredQuota:row.providerMaxConcurrentFeeds,channels:[],viewers:0};
+        scopeRows.set(row.licensedSourceId,group);
+      }
+      group.declaredQuota=Math.min(group.declaredQuota,row.providerMaxConcurrentFeeds);
+      group.channels.push(row.channelNumber);
+      group.viewers+=row.viewers.size;
+    }
+    const sourceScopeDiagnostics={unscopedFeeds,groups:[...scopeRows.values()].map(group=>({
+      ...group,activeFeeds:group.channels.length
+    }))};
+    return {activeFeeds:feeds.size,sourceScopeDiagnostics,
     viewers:[...feeds.values()].reduce((n,row)=>n+row.viewers.size,0),
     // This media instance enforces its licensed channel quota locally.
     // Scaling replicas without a single shared origin / distributed lease
