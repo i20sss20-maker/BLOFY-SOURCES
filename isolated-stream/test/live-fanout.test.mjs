@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import {once,EventEmitter} from 'node:events';
-import {createLiveFanout,relayRetryDelayMs} from '../src/live-fanout.mjs';
+import {createLiveFanout,relayRetryDelayMs,relayViewerPaceDeadline} from '../src/live-fanout.mjs';
 
 test('concurrent feed retries are staggered and remain bounded',()=>{
   assert.equal(relayRetryDelayMs(1,1,1),250);
@@ -1450,4 +1450,54 @@ test('opt-in TS reconnect sends discontinuity before new payload and keeps raw P
  },{reconnectOnUpstreamEnd:true,reconnectDiscontinuity:true,fetchImpl:async()=>{
    calls++;return new Response(new ReadableStream({start(c){if(calls===1){writer=c;c.enqueue(before)}else c.enqueue(after)}}));
  }});
+});
+
+test('cumulative live pacing budget across bursts resets only after the window',()=>{
+  const row={};
+  assert.equal(relayViewerPaceDeadline(row,1000),3000);
+  row.viewerPaceWindowMs=1200;
+  assert.equal(relayViewerPaceDeadline(row,2500),3300);
+  row.viewerPaceWindowMs=2000;
+  assert.equal(relayViewerPaceDeadline(row,3400),3400);
+  row.viewerPaceWindowMs=2100;
+  assert.equal(relayViewerPaceDeadline(row,4000),4000);
+  assert.equal(relayViewerPaceDeadline(row,11000),13000);
+  assert.equal(row.viewerPaceWindowMs,0);
+  assert.equal(relayViewerPaceDeadline(row,500),2500);
+});
+
+test('repeated upstream bursts cannot accumulate pacing delay for one slow viewer',{timeout:10000},async()=>{
+  let writer;
+  const upstream=new ReadableStream({start(c){writer=c}});
+  const broker=createLiveFanout({
+    lookup:async()=>[{address:'8.8.8.8',family:4}],
+    acquireIngressHold:async()=>({ok:true,close:async()=>true}),
+    maxViewerQueueBytes:512*1024,
+    fetchImpl:async()=>new Response(upstream)
+  });
+  class Viewer extends EventEmitter{
+    headersSent=false;destroyed=false;writableEnded=false;writes=0;firstAt=null;
+    writeHead(){this.headersSent=true}
+    get writableLength(){
+      this.firstAt??=performance.now();
+      return performance.now()-this.firstAt>=1250?0:512*1024;
+    }
+    write(){this.writes++;this.firstAt=null;return false}
+    destroy(){this.destroyed=true;this.emit('close')}
+    end(){this.writableEnded=true;this.emit('close')}
+  }
+  const viewer=new Viewer();
+  try{
+    await broker.handle({method:'GET'},viewer,SOURCE);
+    writer.enqueue(packet);writer.enqueue(packet);
+    const until=performance.now()+5000;
+    while(!viewer.destroyed&&performance.now()<until)
+      await new Promise(r=>setTimeout(r,20));
+    const stats=broker.stats();
+    assert.equal(viewer.writes,1);
+    assert.equal(viewer.destroyed,true);
+    assert.equal(stats.slowViewerDisconnects,1);
+    assert.equal(stats.viewerPaceBudgetExhausted,1);
+    assert.ok(stats.viewerPaceWaitMs<2400,'both bursts share the pacing budget');
+  }finally{broker.close()}
 });
