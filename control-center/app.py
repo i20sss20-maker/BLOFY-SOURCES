@@ -37,6 +37,10 @@ for c in f.get("channels",[])[:64]:
     item={k:c.get(k) for k in ("channel","state","viewers","sourceStarts","reconnects","lastUpstreamMediaDurationMs","lastRetryDelayMs","maxLocalDeliveryDelayMs","lastMediaAgeMs")}
     item["lastFailureReason"]=c.get("lastFailureReason") if c.get("lastFailureReason") in reason_keys else None
     item["clock"]={k:(c.get("transportClock") or {}).get(k) for k in clock_keys}
+    audio=c.get("audio") or {}
+    item["audio"]={k:audio.get(k) for k in ("status","hasAudioStream","decodedAudio","audioPayloadPackets","audioContinuityGaps","audioTransportErrorPackets")}
+    item["audio"]["audioCodecs"]=[x for x in audio.get("audioCodecs",[]) if x in ("aac","mp2","mp3","ac3","eac3","opus","unknown")]
+    item["videoCodecs"]=[x for x in audio.get("videoCodecs",[]) if x in ("h264","hevc","mpeg2","av1","unknown")]
     channels.append(item)
 mem={}
 for line in open("/proc/meminfo"):
@@ -111,6 +115,15 @@ try:
             release={"bundleFingerprint":digest.hexdigest(),"fileCount":len(files)}
 except (OSError,ValueError):pass
 out["release"]=release
+# Optional anonymous metadata introduced by the separate source diagnostics QA.
+# A declared issuer quota is not verified provider capacity.
+scope=f.get("sourceScopeDiagnostics")
+out["sourceScope"]=None
+if isinstance(scope,dict):
+    groups=[]
+    for group in scope.get("groups",[])[:64]:
+        groups.append({k:group.get(k) for k in ("declaredQuota","activeFeeds","viewers","channels")})
+    out["sourceScope"]={"unscopedFeeds":scope.get("unscopedFeeds"),"groups":groups}
 # No database promotion, routing changes or service restarts here.
 # OS-wide TCP counters are cumulative, not a per-channel diagnosis.
 out["tcp"]={}
