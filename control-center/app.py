@@ -40,7 +40,7 @@ for line in open("/proc/meminfo"):
     k,v=line.split(":",1)
     if k in ("MemTotal","MemAvailable"):mem[k]=int(v.split()[0])
 journal=env.get("BLOFY_RELAY_CLEANUP_JOURNAL_DIR","")
-out={"ok":d.get("ok") is True,"version":os.path.basename(os.readlink("/proc/"+p+"/cwd")),"restarts":int(run("systemctl","show",unit,"-p","NRestarts","--value")),"cpuCount":os.cpu_count(),"load":os.getloadavg(),"memoryKiB":mem,"diskFreeBytes":shutil.disk_usage("/").free,"direct":d.get("activeDirectMediaClients"),"metrics":{k:f.get(k) for k in keys},"failureReasons":{k:f.get("failureReasons",{}).get(k,0) for k in reason_keys},"latency":f.get("mediaLatency"),"channels":channels,"pendingCleanup":sum(x.startswith(("close-","abandon-")) for x in os.listdir(journal)) if os.path.isdir(journal) else None}
+out={"ok":d.get("ok") is True,"version":os.path.basename(os.readlink("/proc/"+p+"/cwd")),"instance":open("/proc/sys/kernel/random/boot_id").read().strip()+":"+p+":"+open("/proc/"+p+"/stat").read().rsplit(")",1)[1].split()[19],"restarts":int(run("systemctl","show",unit,"-p","NRestarts","--value")),"cpuCount":os.cpu_count(),"load":os.getloadavg(),"memoryKiB":mem,"diskFreeBytes":shutil.disk_usage("/").free,"direct":d.get("activeDirectMediaClients"),"metrics":{k:f.get(k) for k in keys},"failureReasons":{k:f.get("failureReasons",{}).get(k,0) for k in reason_keys},"latency":f.get("mediaLatency"),"channels":channels,"pendingCleanup":sum(x.startswith(("close-","abandon-")) for x in os.listdir(journal)) if os.path.isdir(journal) else None}
 print(json.dumps(out,allow_nan=False))
 '''
 
