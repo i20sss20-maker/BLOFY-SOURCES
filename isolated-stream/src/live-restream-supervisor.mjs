@@ -60,7 +60,7 @@ function safeFile(p){
   return typeof p==='string'&&p.length<=175&&/^[a-zA-Z0-9_.-]+$/.test(p)&&
     !p.includes('..')&&/\.(?:m3u8|ts|mp4|m4s|aac|vtt)$/.test(p);
 }
-function buildCommand(name,ticket,{httpEofReconnect=false,audioMode='copy',fastStart=false}={}){
+function buildCommand(name,ticket,{httpEofReconnect=false,audioMode='copy',fastStart=false,internalOrigin=INTERNAL}={}){
   if(!safePath(name)||!TICKET.test(ticket))throw err('restream_invalid_path');
   if(!['copy','aac'].includes(audioMode))throw err('restream_audio_mode_invalid');
   // ALL interpolated values are strictly hex. No provider URL is added to
@@ -79,7 +79,7 @@ function buildCommand(name,ticket,{httpEofReconnect=false,audioMode='copy',fastS
     // Moderate startup probe budget only on operator-selected NEW paths.
     // Default full probing remains for unusual codecs and delayed PMT/audio.
     (fastStart?'-probesize 262144 -analyzeduration 2000000 ':'')+
-    '-rw_timeout 14000000 -i '+INTERNAL+'/internal/live-feed/'+ticket+
+    '-rw_timeout 14000000 -i '+internalOrigin+'/internal/live-feed/'+ticket+
     ' -map 0:v:0? -map 0:a:0? '+
     // Video is always copied. Only a newly created, operator-approved path
     // may transcode its existing audio to stereo AAC for compatibility.
@@ -93,8 +93,16 @@ export function createLiveRestreamSupervisor({
   maxPaths=MAX_PATHS,maxSharedReaders=MAX_SHARED_READERS,
   httpEofReconnect=false,onUnexpectedError=()=>{},
   standbyEnabled=false,recordHourEnabled=false,
-  salehOnlyOrigin=false,salehUpstreamChannelLimit=1
+  salehOnlyOrigin=false,salehUpstreamChannelLimit=1,
+  localMediaStage=false,localStagePort=18086
 }={}){
+  // Only explicit isolated stage configuration can select these fixed loopback peers.
+  if(localMediaStage===true&&(!Number.isInteger(localStagePort)||localStagePort<1024||localStagePort>65535||standbyEnabled||recordHourEnabled))
+    throw new Error('restream_local_stage_config_invalid');
+  const apiOrigins=localMediaStage===true?{primary:'http://127.0.0.1:9997'}:API_ORIGINS;
+  const hlsOrigins=localMediaStage===true?{primary:'http://127.0.0.1:8888'}:HLS_ORIGINS;
+  const internalOrigin=localMediaStage===true?'http://127.0.0.1:'+localStagePort:INTERNAL;
+  if(localMediaStage===true)maxPaths=Math.min(maxPaths,1);
   if(!Number.isSafeInteger(salehUpstreamChannelLimit)||
       salehUpstreamChannelLimit<1||salehUpstreamChannelLimit>64)
     throw new Error('saleh_origin_channel_limit_invalid');
@@ -105,13 +113,13 @@ export function createLiveRestreamSupervisor({
   const passiveRecorder=createPassiveTsRecorder({clock});
   let operation=false,cleanupAt=0;
   async function mediamtx(method,route,data,engine='primary'){
-    if(!auth||!API_ORIGINS[engine]||(engine==='standby'&&!standbyEnabled))
+    if(!auth||!apiOrigins[engine]||(engine==='standby'&&!standbyEnabled))
       throw err('restream_control_unavailable');
     if(!/^\/v3\/config\/paths\/(?:add|delete|list)(?:\/live-[a-f0-9]{12})?$/.test(route))
       throw err('restream_control_unavailable');
     let reply;
     try{
-      reply=await fetchImpl(API_ORIGINS[engine]+route,{method,redirect:'manual',
+      reply=await fetchImpl(apiOrigins[engine]+route,{method,redirect:'manual',
         signal:AbortSignal.timeout(6500),
         headers:{authorization:auth,accept:'application/json',
           ...(data?{'content-type':'application/json'}:{})},
@@ -142,6 +150,8 @@ export function createLiveRestreamSupervisor({
     recordOneHour=false,recordingRightsConfirmed=false,fastStart=false}={}){
     if(!auth||!portal?.configured)return safe({ok:false,code:'restream_not_configured'},503);
     if(rightsConfirmed!==true)return safe({ok:false,code:'stream_rights_confirmation_required'},403);
+    if(localMediaStage===true&&(backupSourceId||backupChannelId||recordOneHour===true))
+      return safe({ok:false,code:'restream_local_stage_single_source_only'},409);
     if(typeof fastStart!=='boolean')
       return safe({ok:false,code:'restream_fast_start_invalid'},400);
     if(!['copy','aac'].includes(audioMode))
@@ -240,7 +250,7 @@ export function createLiveRestreamSupervisor({
         mediaHealth:{cleanSourceEnds:0,readStalls:0,sourceErrors:0,backupSelections:0},
         engine:'primary',recordOneHour:recordOneHour===true,fastStart};
       const config={source:'publisher',
-        runOnDemand:buildCommand(name,ticket,{httpEofReconnect,audioMode,fastStart}),
+        runOnDemand:buildCommand(name,ticket,{httpEofReconnect,audioMode,fastStart,internalOrigin}),
         runOnDemandRestart:true,runOnDemandStartTimeout:'35s',
         runOnDemandCloseAfter:'15s',maxReaders:maxSharedReaders,
         ...(recordOneHour===true?{
@@ -300,7 +310,7 @@ export function createLiveRestreamSupervisor({
     // The on-demand FFmpeg worker may need more time than a Railway HTTP
     // proxy timeout. Return 202 immediately, then expose the final
     // transport result in the authenticated GET /operator/api/live listing.
-    void verifyRestreamSmoke(HLS_ORIGINS[row.engine],{fetchImpl,pathName:name,timeoutMs:48000})
+    void verifyRestreamSmoke(hlsOrigins[row.engine],{fetchImpl,pathName:name,timeoutMs:48000,allowLocalStage:localMediaStage})
       .then(report=>{
         const feedError=row.lastError&&/^restream_[a-z_]+$/.test(row.lastError)
           ?row.lastError:null;
@@ -552,7 +562,7 @@ export function createLiveRestreamSupervisor({
     const onClose=()=>{if(!res.writableEnded)controller.abort()};
     res.once('close',onClose);
     try{
-      const privateBase=HLS_ORIGINS[row.engine]+'/'+name+'/';
+      const privateBase=hlsOrigins[row.engine]+'/'+name+'/';
       const reply=await fetchImpl(privateBase+file,{redirect:'manual',
         cache:'no-store',signal:controller.signal,
         headers:{accept:'*/*',...(typeof req.headers.range==='string'&&
@@ -567,7 +577,7 @@ export function createLiveRestreamSupervisor({
         const rewritten=raw.replace(/^([^#\r\n][^\r\n]*)$/gm,(line)=>{
           let url;try{url=new URL(line,privateBase)}catch{bad=true;return ''};
           const suffix=url.pathname.slice(('/'+name+'/').length);
-          if(url.origin!==new URL(HLS_ORIGINS[row.engine]).origin||
+          if(url.origin!==new URL(hlsOrigins[row.engine]).origin||
              !url.pathname.startsWith('/'+name+'/')||!safeFile(suffix)){
             bad=true;return '';
           }
