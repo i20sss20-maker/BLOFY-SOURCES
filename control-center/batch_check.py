@@ -134,7 +134,24 @@ def run_account(browser,account,key,seconds,observe=None):
             row["result"]="login_rejected"
             safe_to_continue=result.status in (400,401,403,409,422)
             return row,safe_to_continue
-        logged_in=result.json().get("ok") is True
+        # The official saved-login UI reloads immediately after a successful
+        # exchange. Chromium can discard the POST body during that navigation.
+        # Verify the existing cookie-backed session without repeating redemption.
+        try:
+            payload=result.json()
+            logged_in=isinstance(payload,dict) and payload.get("ok") is True
+            row["loginEvidence"]="response_json" if logged_in else "response_not_confirmed"
+        except Exception:
+            row["loginEvidence"]="response_body_unavailable"
+        if not logged_in:
+            try:
+                check=context.request.get(ORIGIN+"/api/session",timeout=20000,max_redirects=0,headers={"Accept":"application/json","Cache-Control":"no-cache"})
+                row["sessionHttp"]=check.status
+                status=check.json() if check.status==200 else {}
+                logged_in=isinstance(status,dict) and status.get("ok") is True and status.get("active") is True
+                if logged_in:row["loginEvidence"]="verified_active_session"
+            except Exception:
+                row["loginEvidence"]="session_unconfirmed"
         if not logged_in:
             row["result"]="login_not_confirmed"
             return row,False
