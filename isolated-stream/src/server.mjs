@@ -164,6 +164,7 @@ export function createStreamServer({
   });
   const liveSupervisor=createLiveRestreamSupervisor({
     portal:unifiedPortal,fetchImpl,
+    localMediaStage,localStagePort:cfg.port,
     httpEofReconnect:process.env.BLOFY_STREAM_HLS_EOF_RECONNECT_EXPERIMENT==='1',
     mediaPassword:process.env.BLOFY_STREAM_MEDIAMTX_CONTROL_PASSWORD||'',
     standbyEnabled:process.env.BLOFY_STREAM_MEDIAMTX_STANDBY_PATH_FAILOVER==='1',
