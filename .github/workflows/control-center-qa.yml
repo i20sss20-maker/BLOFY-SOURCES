@@ -1,0 +1,24 @@
+name: Control Center QA
+on:
+  push:
+    branches: [qa/blofy-control-center-20261130]
+  pull_request:
+    paths: ['control-center/**', '.github/workflows/control-center-qa.yml']
+permissions:
+  contents: read
+jobs:
+  local-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: python -m unittest discover -s control-center -p 'test_*.py'
+      - run: python -m py_compile control-center/app.py
+      - run: |
+          python -c 'import re,pathlib; s=pathlib.Path("control-center/index.html").read_text(); pathlib.Path("/tmp/control-center.js").write_text(re.search(r"<script[^>]*>(.*?)</script>",s,re.S).group(1))'
+          node --check /tmp/control-center.js
