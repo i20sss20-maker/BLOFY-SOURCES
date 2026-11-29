@@ -14,6 +14,7 @@ import subprocess
 import threading
 from urllib.parse import urlsplit
 from synthetic_lab import run_synthetic
+from diagnostics import diagnose
 
 HOSTS = {"HostBrr": "77.90.2.179", "Linode": "172.239.239.142"}
 REMOTE = r'''
@@ -62,6 +63,7 @@ def collect(host, key):
 def make_handler(key, token, port):
     lock=threading.Lock()
     lab_lock=threading.Lock()
+    previous={ }
     html=Path(__file__).with_name("index.html").read_text(encoding="utf-8")
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self,*args): pass
@@ -104,6 +106,9 @@ def make_handler(key, token, port):
                 with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
                     futures={name:pool.submit(collect,host,key) for name,host in HOSTS.items()}
                     data={name:future.result() for name,future in futures.items()}
+                for name,item in data.items():
+                    item["diagnosis"]=diagnose(previous.get(name),item)
+                    previous[name]=item
                 return self.respond(200,json.dumps(data,allow_nan=False).encode(),"application/json")
             finally: lock.release()
     return Handler
