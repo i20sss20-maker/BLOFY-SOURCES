@@ -192,6 +192,30 @@ for(const channels of [1,16]){
    assert.equal(s.totalViewerLimitRejections,1);
    assert.equal(s.sourceLimitRejections,0);
    assert.equal(s.slowViewerDisconnects,0);
+   // Replace ten viewers while the other 140 keep watching. Use the same
+   // channels so none need a new authorized provider connection.
+   const retired=readers.splice(0,10);
+   await Promise.all(retired.map(reader=>reader.cancel()));
+   await waitFor(()=>fanout.stats().viewers===140);
+   const replacements=Array.from({length:10},(_,i)=>fetch(base+'/'+(i%channels+1)));
+   requests.push(...replacements);
+   await waitFor(()=>fanout.stats().viewers===150);
+   const fresh=Buffer.from(TS);fresh[10]=0x65;
+   // New viewers may read the bounded current-session bootstrap. Drain
+   // the original readers' next chunks separately and prove freshness.
+   for(const c of upstreams.values())c.enqueue(new Uint8Array(fresh));
+   const newResponses=await Promise.all(replacements);
+   for(const response of newResponses){
+    assert.equal(response.status,200);
+    readers.push(response.body.getReader());
+   }
+   const continuing=await Promise.all(readers.slice(0,140).map(reader=>reader.read()));
+   assert.ok(continuing.every(x=>!x.done&&Buffer.compare(Buffer.from(x.value),fresh)===0));
+   assert.equal(fanout.stats().viewers,150);
+   assert.equal(fanout.stats().viewersAccepted,160);
+   assert.equal(fanout.stats().activeFeeds,channels);
+   assert.equal(calls,channels,'viewer replacement must not reopen active upstreams');
+   assert.equal(fanout.stats().slowViewerDisconnects,0);
   }finally{
    fanout.close();
    server.closeAllConnections();
