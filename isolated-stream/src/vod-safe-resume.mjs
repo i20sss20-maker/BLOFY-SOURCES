@@ -55,7 +55,14 @@ export async function* resumableVodBody({reader,first,plan,signal,openResume,onR
       try {current.releaseLock();} catch {throw new Error('relay_vod_release_unconfirmed');}
       // Only one sequential retry after closing the old reader. The caller
       // must preserve the owner/ingress fence and provider authorization.
+      // A viewer can disconnect while the old reader is being released.
+      // Do not invoke the provider again after cancellation.
+      if (signal.aborted) throw signal.reason||new Error('relay_aborted');
       const response=await openResume(plan.start+sent,plan);
+      if (signal.aborted) {
+        await response.body?.cancel().catch(()=>{});
+        throw signal.reason||new Error('relay_aborted');
+      }
       if (!validVodResume(response,plan,plan.start+sent)||!response.body) {
         await response.body?.cancel().catch(()=>{});
         throw new Error('relay_vod_resume_rejected');
