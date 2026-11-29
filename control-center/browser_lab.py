@@ -45,12 +45,16 @@ def worker(folder):
                 deadline=time.monotonic()+MAX_SECONDS
                 write_state(folder,{"status":"opening","secondsRemaining":MAX_SECONDS})
                 page.goto(WEB_URL,wait_until="domcontentloaded",timeout=20000)
+                page.set_default_timeout(3000)
                 while time.monotonic()<deadline and not (folder/"stop").exists() and not page.is_closed():
                     # Do not inspect fields, credentials, page text, media URLs,
                     # cookies, network headers, source names or customer IDs.
                     from urllib.parse import urlsplit
                     u=urlsplit(page.url)
-                    rows=page.evaluate(VIDEO_SAMPLE) if u.scheme=="https" and u.netloc=="tv.blofyplayer.com" else []
+                    rows=[]
+                    if u.scheme=="https" and u.netloc=="tv.blofyplayer.com":
+                        try:rows=page.evaluate(VIDEO_SAMPLE)
+                        except Exception:pass  # navigation may replace the document
                     write_state(folder,{"status":"running","secondsRemaining":max(0,int(deadline-time.monotonic())),"videos":rows})
                     page.wait_for_timeout(1000)
                 context.close()
@@ -86,11 +90,14 @@ class BrowserLab:
         with self.lock:
             if self.proc is not None and self.proc.poll() is None:return {"status":"busy"}
             if self.temp is not None:self.temp.cleanup()
+            self.proc=None
             self.temp=tempfile.TemporaryDirectory(prefix="blofy-browser-")
             env={k:os.environ[k] for k in ("PATH","SystemRoot","WINDIR","TEMP","TMP","TMPDIR","HOME","USERPROFILE","LOCALAPPDATA","APPDATA","DISPLAY","WAYLAND_DISPLAY","XDG_RUNTIME_DIR","PLAYWRIGHT_BROWSERS_PATH") if k in os.environ}
             try:
                 self.proc=subprocess.Popen([sys.executable,str(Path(__file__).resolve()),"--worker",self.temp.name],env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             except OSError:
+                self.temp.cleanup()
+                self.temp=None
                 return {"status":"error","reason":"Unable to start isolated browser."}
             self.started=time.monotonic()
             return {"status":"opening"}
