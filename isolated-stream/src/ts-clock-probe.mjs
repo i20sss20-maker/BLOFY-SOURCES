@@ -15,12 +15,14 @@ export function createTsClockProbe(){
     const pid=((b[p+1]&31)<<8)|b[p+2],control=(b[p+3]>>4)&3;
     if(pid===8191||!(control&2))return;
     const len=b[p+4];
-    if(len<1||len>183)return;
+    if(len<1||(control===2&&len!==183)||(control===3&&len>182))return;
     const flags=b[p+5],discontinuity=!!(flags&0x80);
     if(discontinuity){
       signalled++;current.delete(pid);previous.delete(pid);
     }
-    if(!(flags&0x10)||len<7)return;
+    // Invalid reserved bits or PCR extension must not poison the baseline.
+    if(!(flags&0x10)||len<7||(b[p+10]&0x7e)!==0x7e||
+       ((b[p+10]&1)*256+b[p+11])>=300)return;
     const base=b[p+6]*2**25+b[p+7]*2**17+b[p+8]*2**9+b[p+9]*2+(b[p+10]>>7);
     if(!current.has(pid)&&current.size>=MAX_PID_CLOCKS)return;
     const inside=current.has(pid),old=inside?current.get(pid):previous.get(pid);
