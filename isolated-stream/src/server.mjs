@@ -133,7 +133,8 @@ export function createStreamServer({
     }finally{checking=false;}
   }
   const unifiedPortal=createUnifiedPortalClient({
-    secret:process.env.BLOFY_STREAM_UNIFIED_BRIDGE_KEY||'',fetchImpl
+    secret:process.env.BLOFY_STREAM_UNIFIED_BRIDGE_KEY||'',
+    origin:process.env.BLOFY_STREAM_UNIFIED_ORIGIN||undefined,fetchImpl
   });
   const sharedReadiness=createSharedLiveReadiness({
     portal:unifiedPortal,sourceName:'saleh',search:'V SPORT',
@@ -615,7 +616,8 @@ if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href){
     if(process.env.BLOFY_STREAM_UNIFIED_PROBE_ON_BOOT==='1'){
       const timer=setTimeout(()=>{
         const portal=createUnifiedPortalClient({
-          secret:process.env.BLOFY_STREAM_UNIFIED_BRIDGE_KEY||''
+          secret:process.env.BLOFY_STREAM_UNIFIED_BRIDGE_KEY||'',
+          origin:process.env.BLOFY_STREAM_UNIFIED_ORIGIN||undefined
         });
         void portal.overview().then(({status,body})=>{
           console.info('BLOFY_STREAM_UNIFIED_BRIDGE_PROOF',JSON.stringify({
