@@ -145,9 +145,17 @@ def run_account(browser,account,key,seconds,observe=None):
             row["loginEvidence"]="response_body_unavailable"
         if not logged_in:
             try:
-                check=context.request.get(ORIGIN+"/api/session",timeout=20000,max_redirects=0,headers={"Accept":"application/json","Cache-Control":"no-cache"})
-                row["sessionHttp"]=check.status
-                status=check.json() if check.status==200 else {}
+                # Wait for the saved-login reload to settle before querying the
+                # session in the browser's original same-origin context.
+                page.locator('[data-go="live"]:visible').first.wait_for(timeout=30000)
+                if not same_origin(page.url):raise RuntimeError("unexpected origin")
+                check=page.evaluate("""async () => {
+                    const r=await fetch('/api/session',{credentials:'same-origin',cache:'no-store',redirect:'error',signal:AbortSignal.timeout(18000)});
+                    const j=r.status===200?await r.json():{};
+                    return {http:r.status,ok:j.ok===true,active:j.active===true};
+                }""")
+                row["sessionHttp"]=check["http"]
+                status=check if check["http"]==200 else {}
                 logged_in=isinstance(status,dict) and status.get("ok") is True and status.get("active") is True
                 if logged_in:row["loginEvidence"]="verified_active_session"
             except Exception:
