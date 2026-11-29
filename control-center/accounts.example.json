@@ -77,20 +77,20 @@
   {
     "enabled": false,
     "mode": "xtream",
-    "host": "https://x.blofyplayer.com",
+    "host": "https://y.blofyplayer.com",
     "username": "TEST_USERNAME",
     "password": "TEST_PASSWORD"
   },
   {
     "enabled": false,
     "mode": "xtream",
-    "host": "https://x.blofyplayer.com",
+    "host": "https://y.blofyplayer.com",
     "username": "TEST_USERNAME",
     "password": "TEST_PASSWORD"
   },
   {
     "enabled": false,
     "mode": "m3u",
-    "url": "https://x.blofyplayer.com/get.php?username=TEST_USERNAME&password=TEST_PASSWORD&type=m3u_plus&output=ts"
+    "url": "https://y.blofyplayer.com/get.php?username=TEST_USERNAME&password=TEST_PASSWORD&type=m3u_plus&output=ts"
   }
 ]
