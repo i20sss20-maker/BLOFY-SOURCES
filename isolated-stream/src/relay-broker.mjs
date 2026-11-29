@@ -4,6 +4,7 @@
 import {randomBytes,timingSafeEqual} from 'node:crypto';
 import {Readable} from 'node:stream';
 import {pipeline} from 'node:stream/promises';
+import {vodResumePlan,resumableVodBody} from './vod-safe-resume.mjs';
 import {assertPublicMediaUrl} from './relay-guard.mjs';
 import {createLiveFanout} from './live-fanout.mjs';
 import {createRelayIngressFence} from './engine-ingress-fence.mjs';
@@ -361,7 +362,32 @@ export function createRelayBroker({
         return failRelay(res,'relay_not_playable_media');
       }
       res.writeHead(upstream.status,permittedReturnHeaders(upstream));
-      const generator=Readable.from((async function*(){
+      // Opt in only after the provider has approved sequential reconnects.
+      // No change to live fanout, grants, source admission or ownership.
+      const plan=row.kind!=='live'&&runtimeLeaseEnv.BLOFY_RELAY_VOD_SAFE_RESUME==='1'
+        ?vodResumePlan(upstream):null;
+      let resumeTimer;
+      const generator=Readable.from(plan?resumableVodBody({
+        reader,first:first.value,plan,signal:controller.signal,
+        openResume:async(offset,p)=>{
+          if(draining||!runtimeLease.allows()||controller.signal.aborted)
+            throw new Error('relay_vod_resume_fenced');
+          const checked=await assertPublicMediaUrl(target.href,{lookup});
+          if(draining||!runtimeLease.allows()||controller.signal.aborted)
+            throw new Error('relay_vod_resume_fenced');
+          // Retain the existing admission hold. Never open a second stream
+          // concurrently or follow additional redirects on continuation.
+          resumeTimer=setTimeout(()=>controller.abort(new Error('relay_vod_resume_timeout')),firstByteTimeoutMs);
+          failureCounts.relay_vod_resume_attempted=(failureCounts.relay_vod_resume_attempted||0)+1;
+          return fetchImpl(checked,{method:'GET',headers:{...headers,
+            range:'bytes='+offset+'-'+p.end,'if-range':p.etag},
+            redirect:'manual',signal:controller.signal});
+        },
+        onRecovered:()=>{
+          clearTimeout(resumeTimer);
+          failureCounts.relay_vod_resume_recovered=(failureCounts.relay_vod_resume_recovered||0)+1;
+        }
+      }):(async function*(){
         yield Buffer.from(first.value);
         while(true){
           const n=await reader.read();
@@ -370,7 +396,7 @@ export function createRelayBroker({
         }
       })());
       try{await pipeline(generator,res,{signal:controller.signal})}
-      finally{try{await reader.cancel()}catch{}try{reader.releaseLock()}catch{}}
+      finally{clearTimeout(resumeTimer);try{await reader.cancel()}catch{}try{reader.releaseLock()}catch{}}
     }catch(error){
       const reason=String(error?.message||'');
       const transportCode=String(error?.cause?.code||error?.code||'');
