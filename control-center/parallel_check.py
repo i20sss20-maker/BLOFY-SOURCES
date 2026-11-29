@@ -10,6 +10,7 @@ from pathlib import Path
 import secrets
 import time
 from collections import Counter
+from urllib.parse import urlencode, urlsplit, parse_qs
 from batch_check import (ORIGIN, WEB_URL, DEFAULT_HOME, load_accounts, device_key,
     same_origin, endpoint, media_request, scan_servers, save_report, utc, VIDEO_SAMPLE)
 from browser_qoe import ProgressTracker
@@ -207,12 +208,47 @@ async def run_parallel(browser,accounts,key,seconds,report,checkpoint,observe=No
             r=s["row"]
             print(f'{r["id"]} {r["result"]} logout={r["logoutConfirmed"]}',flush=True)
 
+def mix_m3u(accounts):
+    """Split existing Xtream cases between two login modes, never duplicate a subscription."""
+    indexes=[i for i,a in enumerate(accounts) if a["mode"]=="xtream"]
+    if len(indexes)<2:raise ValueError("At least two Xtream test accounts are required")
+    converted=set(indexes[(len(indexes)+1)//2:])
+    rows=[]
+    for i,a in enumerate(accounts):
+        if i not in converted:
+            rows.append(dict(a))
+            continue
+        query=urlencode({"username":a["username"],"password":a["password"],"type":"m3u_plus","output":"ts"})
+        rows.append({"id":a["id"],"mode":"m3u","url":"https://y.blofyplayer.com:443/get.php?"+query})
+    return rows
+
+def account_identity(account):
+    if account["mode"]=="code":return ("code",account["code"])
+    if account["mode"]=="xtream":return ("provider",account["username"])
+    params=parse_qs(urlsplit(account["url"]).query,keep_blank_values=True)
+    user=params.get("username",[])
+    password=params.get("password",[])
+    if len(user)!=1 or not user[0] or len(password)!=1 or not password[0]:
+        raise ValueError("Invalid M3U credentials")
+    return ("provider",user[0])
+
+def mode_summary(rows):
+    result={}
+    for row in rows:
+        counts=result.setdefault(row["mode"],{"total":0,"results":{},"logoutConfirmed":0})
+        counts["total"]+=1
+        status=row["result"]
+        counts["results"][status]=counts["results"].get(status,0)+1
+        counts["logoutConfirmed"]+=int(row["logoutConfirmed"] is True)
+    return result
+
 def main():
     p=argparse.ArgumentParser(description="BLOFY simultaneous authorized same-channel test")
     p.add_argument("--accounts",required=True,type=Path)
     p.add_argument("--confirm-test-accounts",action="store_true")
     p.add_argument("--confirm-shared-feed",action="store_true",help="Confirm 30 viewers are authorized and the chosen common feed is within provider limits")
     p.add_argument("--seconds",type=int,choices=(30,60,120),default=60)
+    p.add_argument("--include-m3u",action="store_true",help="Convert approximately half the Xtream cases to M3U login without increasing total accounts")
     p.add_argument("--headed",action="store_true")
     p.add_argument("--skip-servers",action="store_true")
     p.add_argument("--key",type=Path,default=Path.home()/".ssh"/"blofy_engine_v2")
@@ -226,7 +262,8 @@ def main():
         key=device_key(args.device_key_file)
         if not 2<=len(accounts)<=30 or any(a.get("channel_id") for a in accounts):
             raise ValueError("Expected 2–30 accounts without custom channels")
-        identities=[(a["mode"],a.get("code") or a.get("username") or a.get("url")) for a in accounts]
+        if args.include_m3u:accounts=mix_m3u(accounts)
+        identities=[account_identity(a) for a in accounts]
         if len(set(identities))!=len(accounts):raise ValueError("Duplicate accounts")
         from playwright.async_api import async_playwright
     except (OSError,ValueError,ImportError):p.error("Invalid account file, duplicated accounts, missing dependencies or device key; secrets withheld.")
@@ -255,6 +292,7 @@ def main():
                 report["serversAfter"]=scan_servers(args.key)
                 report["serverDiagnosis"]={n:diagnose((report.get("serversBefore") or {}).get(n),d) for n,d in report["serversAfter"].items()}
             except Exception:report["serverSnapshotUnavailable"]=True
+        report["modeSummary"]=mode_summary(report["accounts"])
         report["finishedAt"]=utc()
         checkpoint()
         print("REPORT: "+str(path),flush=True)
