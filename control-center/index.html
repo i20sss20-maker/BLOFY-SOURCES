@@ -54,6 +54,12 @@ function render(name,d){
  card.append(el("p","خدمات systemd الفاشلة: "+fmt(sec.failedUnits)+" · المساحة الحرة: "+(Number.isFinite(d.diskFreeBytes)?(d.diskFreeBytes/1073741824).toFixed(1)+" GiB":"—")));
  card.append(el("p","هذه لقطة إعدادات، وليست تدقيقًا شاملاً لقواعد الحماية أو DDoS."));
  if(sec.ufwActive===false||sec.sshPasswordAuthentication==="yes"||sec.sshRootLogin==="yes"||sec.fail2banActive===false)card.append(el("p","تنبيه: راجع إعدادات الحماية قبل إجراء أي تغيير.","warn"));
+ card.append(el("h3","FAILOVER CENTER · فحص الجاهزية"));
+ const flags=d.relayFlags||{},handoff=d.handoff||{};
+ for(const [label,k] of [["ملكية المحرك","ENGINE_OWNERSHIP"],["منع الدخول أثناء النقل","INGRESS_FENCE"],["حجوزات الدخول","INGRESS_HOLDS"],["تصريح التشغيل الدوري","RUNTIME_LEASE"],["إشارات انقطاع TS","TS_DISCONTINUITY"],["استعادة VOD","VOD_SAFE_RESUME"]])card.append(el("p",label+": "+labelBool(flags["BLOFY_RELAY_"+k])));
+ card.append(el("p","حجوزات الدخول المعلقة: "+fmt(handoff.pendingIngressHolds)+" · تحرير غير مؤكد: "+fmt(handoff.unconfirmedIngressReleases)+" · عمليات نقل المصدر المعلقة: "+fmt(handoff.pendingSourceHandoffs)));
+ card.append(el("p","تصريح التشغيل الحالي: "+labelBool(handoff.runtimeLease?.permitted)+" · البطاقات النشطة: "+fmt(handoff.activeTickets)));
+ card.append(el("p","لا يثبت هذا الفحص ملكية المصدر أو مزامنة قاعدة البيانات. التحويل الفعلي وإعادة التشغيل غير متاحين هنا.","warn"));
  card.append(el("h3","NETWORK CENTER · عدادات TCP"));
  const tcp=d.tcp||{};
  card.append(el("p","RetransSegs: "+fmt(tcp.RetransSegs)+" · EstabResets: "+fmt(tcp.EstabResets)+" · CurrEstab: "+fmt(tcp.CurrEstab)));
