@@ -20,7 +20,7 @@ def diagnose(before,after):
     findings=[]
     if eof and eof>0:
         findings.append("upstream_response_ended")
-        if b.get("activeFeeds",0)>1: findings.append("check_source_quota_and_path")
+        if type(b.get("activeFeeds")) is int and b["activeFeeds"]>1: findings.append("check_source_quota_and_path")
     if changes["slowViewerDisconnects"]: findings.append("downstream_backpressure")
     if changes["sourceLimitRejections"]: findings.append("declared_source_limit_reached")
     if changes["capacityRejections"]: findings.append("local_capacity_rejection")
@@ -28,12 +28,12 @@ def diagnose(before,after):
     if changes["sourceOutages"]: findings.append("source_outage_recorded")
     if changes["upstreamReconnects"] and not eof: findings.append("reconnect_other_or_unknown")
     old={x.get("channel"):x for x in before.get("channels",[]) if isinstance(x,dict)}
-    clock=0
+    clock=None
     for c in after.get("channels",[]):
         prev=old.get(c.get("channel"))
         if prev:
             n=delta(prev.get("clock",{}),c.get("clock",{}),"backwardAcross")
-            clock+=n or 0
+            if n is not None: clock=(clock or 0)+n
     changes["observedPCRBackwardAcross"]=clock
     if clock: findings.append("pcr_boundary_backwards_not_video_proof")
     if not findings:
