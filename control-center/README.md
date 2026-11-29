@@ -39,3 +39,34 @@ Choose Code, Xtream, M3U, same-channel multiple viewers or distinct authorized c
 
 ## Local QA acceptance
 Before relying on the dashboard, launch it on the operator workstation, check both SSH snapshots against the actual servers, and verify the official player lab with a dedicated authorized test account. The dashboard never changes production services. CI uses synthetic fixtures and mocked SSH collectors, not live accounts. Actual multi-account network playback inside the dashboard, an external LLM assistant, live updates and failover writes remain outside this QA release.
+
+
+## PowerShell-only batch QA (no dashboard required)
+
+From the checked-out QA repo on Windows:
+
+```powershell
+git pull --ff-only
+python -m pip install -r .\control-center\requirements-batch.txt
+python -m playwright install chromium
+.\control-center\run-batch.ps1
+
+```
+
+The first launcher invocation creates a **disabled template** outside the repository at %LOCALAPPDATA%\BLOFY-Control\accounts.json (15 Code entries, two Xtream entries, one M3U entry). Fill dedicated test credentials, set selected entries to enabled: true, and do not commit, upload or share this plaintext file. Optional channel_id is a string of digits; the channel must already be visible in the first live catalog page, otherwise the account is reported as inconclusive. If omitted the official player's initial selection is tested. All enabled entries (up to 30) are processed sequentially, not concurrently.
+
+```powershell
+.\control-center\run-batch.ps1 -ConfirmTestAccounts -Seconds 60
+
+```
+
+If script execution is restricted, do not weaken policy. Run Python directly:
+
+```powershell
+python .\control-center\batch_check.py --accounts "$env:LOCALAPPDATA\BLOFY-Control\accounts.json" --confirm-test-accounts --seconds 60
+
+```
+
+For server-only diagnostics use python .\control-center\batch_check.py. For visible browser testing add --headed (or -Headed via launcher). The account runner uses the official player UI, normal login and logout, and a stable local test-device key. New dedicated codes can bind to this device; existing device-bound codes may be rejected. Never use customer accounts. The source host must be the approved official BLOFY HTTPS host; arbitrary external Xtream providers are not supported by this release. The official site's available login modes and browser codec support determine which tests work. No account is provisioned or unbound. Do not exceed licensed upstream concurrency, and close other sessions on these accounts first.
+
+The runner measures picture evidence, approximate frame progress, waiting, backward position, media HTTP status counts and failures, plus read-only server snapshots before and during each case and at the end. First picture timing includes opening the live page. No external LLM is called; server diagnoses are rule-based and host-wide. No source-to-screen latency or decoded audio quality claim. Failed or uncertain login/logout stops further accounts where session state may be ambiguous; successful logout does not establish provider-side release, so the operator must verify available entitlement. Reports are saved locally under %LOCALAPPDATA%\BLOFY-Control\reports, contain only numbered cases and measurements, and never include input passwords/codes or media URLs. The account file itself is plaintext; keep it in your private Windows profile. SSH uses your existing trusted key and agent; scans may be unavailable if the key is locked. Offline CI does not prove the actual deployed site's account login or server access.
