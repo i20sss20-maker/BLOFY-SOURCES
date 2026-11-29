@@ -60,6 +60,15 @@ function render(name,d){
  card.append(el("p","حجوزات الدخول المعلقة: "+fmt(handoff.pendingIngressHolds)+" · تحرير غير مؤكد: "+fmt(handoff.unconfirmedIngressReleases)+" · عمليات نقل المصدر المعلقة: "+fmt(handoff.pendingSourceHandoffs)));
  card.append(el("p","تصريح التشغيل الحالي: "+labelBool(handoff.runtimeLease?.permitted)+" · البطاقات النشطة: "+fmt(handoff.activeTickets)));
  card.append(el("p","لا يثبت هذا الفحص ملكية المصدر أو مزامنة قاعدة البيانات. التحويل الفعلي وإعادة التشغيل غير متاحين هنا.","warn"));
+ card.append(el("h3","DATABASE CENTER · قاعدة النقل المرشحة"));
+ const db=d.database||{};
+ card.append(el("p",db.status==="observed"?"وضع الاستعادة: "+labelBool(db.inRecovery):"تعذر قراءة حالة قاعدة البيانات."));
+ for(const r of db.replication||[])card.append(el("p","Replication: "+fmt(r.state)+" · "+fmt(r.syncState)+" · فرق WAL: "+fmt(r.lagBytes)+" bytes"));
+ if(db.receiver)card.append(el("p","Receiver: "+fmt(db.receiver.status)+" · WAL غير المطبق: "+fmt(db.pendingBytes)+" bytes"));
+ card.append(el("p","هذه قاعدة النقل المرشحة فقط. لا تثبت ارتباط اشتراكات الإنتاج بها أو سلامة الترقية تلقائيًا.","warn"));
+ card.append(el("h3","UPDATE CENTER · بصمة المحرك"));
+ card.append(el("p","الملفات: "+fmt(d.release?.fileCount)+" · SHA256: "+(d.release?.bundleFingerprint||"غير متاح")));
+ card.append(el("p","المقارنة للملفات الموجودة على القرص، وليس إثباتًا لنسخة كل وحدة محملة في الذاكرة. التحديث الفعلي غير متاح."));
  card.append(el("h3","NETWORK CENTER · عدادات TCP"));
  const tcp=d.tcp||{};
  card.append(el("p","RetransSegs: "+fmt(tcp.RetransSegs)+" · EstabResets: "+fmt(tcp.EstabResets)+" · CurrEstab: "+fmt(tcp.CurrEstab)));
@@ -74,7 +83,11 @@ async function snapshot(){
  const r=await fetch("/api/snapshot",{headers:{"X-Blofy-Local":token},cache:"no-store"});
  if(!r.ok)throw Error("HTTP "+r.status);
  const data=await r.json();
- root.replaceChildren(...Object.entries(data).map(([name,d])=>render(name,d)));
+ const views=Object.entries(data).map(([name,d])=>render(name,d));
+ const a=data.HostBrr?.release?.bundleFingerprint,b=data.Linode?.release?.bundleFingerprint;
+ const comparison=el("section",undefined,"card");comparison.append(el("h2","مقارنة المحركات"));
+ comparison.append(el("p",a&&b?(a===b?"بصمة ملفات المحركين متطابقة":"بصمة ملفات المحركين مختلفة"):"المقارنة غير متاحة",a&&b?(a===b?"good":"warn"):""));
+ root.replaceChildren(comparison,...views);
  previous=data;latest={collectedAt:new Date().toISOString(),scope:"transport snapshot; no decoded-video proof",servers:data};exportButton.disabled=false;
  return latest;
 }
