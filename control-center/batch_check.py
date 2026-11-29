@@ -225,6 +225,7 @@ def main():
     if args.accounts and not args.confirm_test_accounts:p.error("Use dedicated authorized test accounts and explicitly confirm.")
     try:accounts=load_accounts(args.accounts) if args.accounts else []
     except (OSError,ValueError):p.error("Invalid account file. Check schema, official host and account fields. No secrets are printed.")
+    if args.accounts and not accounts:p.error("No enabled test accounts. Fill the local template and enable selected entries.")
     if not accounts and args.skip_servers:p.error("No tests selected")
     if accounts:
         try:
