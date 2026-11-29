@@ -510,3 +510,31 @@ test('synthetic source access and quota refusals do not open a backup or become 
   }finally{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));await service.stop(started.body.path);}
  }
 });
+
+
+test('isolated local supervisor uses pinned loopback control and feed, rejects extra source and recording',async()=>{
+ const calls=[];
+ const portal={configured:true,liveChannel:async ({sourceId,channelId})=>({status:200,body:{ok:true,kind:'live',extension:'ts',sourceUrl,sourceId,channelId}})};
+ const service=createLiveRestreamSupervisor({portal,mediaPassword:password,localMediaStage:true,localStagePort:18086,lookup:async()=>[{address:'8.8.8.8',family:4}],fetchImpl:async(url,options)=>{
+   calls.push({url:String(url),method:options.method,body:options.body});
+   assert.equal(options.redirect,'manual');
+   return new Response(JSON.stringify({items:[]}),{status:200});
+ }});
+ assert.throws(()=>createLiveRestreamSupervisor({localMediaStage:true,standbyEnabled:true}),/restream_local_stage_config_invalid/);
+ assert.throws(()=>createLiveRestreamSupervisor({localMediaStage:true,recordHourEnabled:true}),/restream_local_stage_config_invalid/);
+ assert.throws(()=>createLiveRestreamSupervisor({localMediaStage:true,localStagePort:'18086'}),/restream_local_stage_config_invalid/);
+ assert.equal((await service.mediaEngineHealth()).ok,true);
+ assert.equal(calls[0].url,'http://127.0.0.1:9997/v3/config/paths/list');
+ assert.equal((await service.start({...row(),recordOneHour:true})).status,409);
+ assert.equal((await service.start({...row(),backupSourceId:'550e8400-e29b-41d4-a716-446655440001',backupChannelId:'99'})).status,409);
+ const started=await service.start(row());
+ assert.equal(started.status,201);
+ const config=calls.find(x=>x.method==='POST');
+ assert.ok(config.url.startsWith('http://127.0.0.1:9997/v3/config/paths/add/'));
+ const command=JSON.parse(config.body).runOnDemand;
+ assert.ok(command.includes('http://127.0.0.1:18086/internal/live-feed/'));
+ assert.ok(!command.includes('railway.internal')&&!command.includes('secret-password'));
+ assert.equal((await service.start({...row(),channelId:'99'})).status,409);
+ assert.equal((await service.stop(started.body.path)).status,200);
+ assert.ok(calls.every(c=>c.url.startsWith('http://127.0.0.1:9997/')));
+});
