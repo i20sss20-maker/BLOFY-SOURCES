@@ -22,3 +22,4 @@ jobs:
       - run: |
           python -c 'import re,pathlib; s=pathlib.Path("control-center/index.html").read_text(); pathlib.Path("/tmp/control-center.js").write_text(re.search(r"<script[^>]*>(.*?)</script>",s,re.S).group(1))'
           node --check /tmp/control-center.js
+      - run: python -c 'import sys,json; sys.path.insert(0,"control-center"); from synthetic_lab import run_synthetic; r=run_synthetic(); print(json.dumps(r)); assert r["status"]=="pass"'
