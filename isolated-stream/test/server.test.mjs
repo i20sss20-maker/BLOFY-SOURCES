@@ -85,3 +85,28 @@ test('relay health provides bounded transport latency only to authenticated inte
   assert.equal(JSON.stringify(body).includes(token),false);
  },{relaySharedToken:token,sharedLiveEnabled:true});
 });
+
+
+test('isolated media canary only accepts the explicitly pinned local HLS peer',async()=>{
+ const engineUrl='http://127.0.0.1:8888';
+ assert.throws(()=>createStreamServer({...baseOpts,engineUrl}),/invalid_private_url/);
+ for(const url of ['http://127.0.0.1:8889','http://localhost:8888','http://169.254.169.254:8888',baseOpts.engineUrl])
+  assert.throws(()=>createStreamServer({...baseOpts,engineUrl:url,localMediaStage:true}));
+ const secret='stage-local-canary-test-secret-over-32-characters';
+ const seen=[];
+ const ts=new Uint8Array(564);ts[0]=ts[188]=ts[376]=0x47;
+ await withApp(async base=>{
+  assert.equal((await fetch(base+'/internal/smoke',{method:'POST'})).status,401);
+  assert.equal(seen.length,0);
+  const response=await fetch(base+'/internal/smoke',{method:'POST',headers:{authorization:'Bearer '+secret}});
+  assert.equal(response.status,200);
+  const report=await response.json();
+  assert.equal(report.mediaVerified,true);
+  assert.equal(report.realSourceVerified,false);
+  assert.deepEqual(seen,[engineUrl+'/smoke/index.m3u8',engineUrl+'/smoke/seg.ts']);
+  assert.equal((await fetch(base+'/health/media')).status,200);
+ },{engineUrl,localMediaStage:true,adminToken:secret,fetchImpl:async(url,init)=>{
+   seen.push(String(url));assert.equal(init.redirect,'manual');
+   return new Response(String(url).endsWith('.m3u8')?'#EXTM3U\\n#EXTINF:4,\\nseg.ts\\n'.replaceAll('\\n','\n'):ts,{status:200});
+ }});
+});
