@@ -12,7 +12,7 @@ video{width:100%;aspect-ratio:16/9;background:#08070b;border-radius:10px}input,s
 <div class="lab-controls"><label>ملف M3U محلي <input id="playlist-file" type="file" accept=".m3u,.m3u8"></label><select id="playlist" aria-label="اختيار قناة"><option value="">اختر قناة</option></select></div>
 <div class="lab-controls"><label>رابط بث HTTPS <input id="media-url" type="password" autocomplete="off" spellcheck="false"></label><label><input id="authorized" type="checkbox"> لدي صلاحية تشغيل المصدر وسعة متاحة</label><button id="remote-start">اختبار الرابط</button></div>
 <p id="lab-status" role="status"></p><div id="lab-tiles" class="grid lab-tiles"></div></section>
-<footer>العدادات تراكمية منذ بدء المحرك. الفروق بين الفحصين لا تعني قياس الصورة أو زمن البث من المصدر.</footer></main>
+<section class="card"><h2>CAPACITY LAB · اختبار تحمل اصطناعي</h2><p>اختبار محلي لـ150 مشاهدًا على قناة واحدة وعلى 16 قناة باستخدام مصادر محاكاة، دون فتح أي اتصال بمصدر حقيقي. يتطلب Node.js 22.</p><button id="synthetic-run">تشغيل اختبار 150 مشاهدًا</button><p id="synthetic-result" role="status">لم يُنفّذ الاختبار.</p></section><footer>العدادات تراكمية منذ بدء المحرك. الفروق بين الفحصين لا تعني قياس الصورة أو زمن البث من المصدر.</footer></main>
 <script nonce="__NONCE__">
 const token="__NONCE__";const root=document.getElementById("servers"),status=document.getElementById("status"),button=document.getElementById("scan");let previous={};
 const el=(tag,value,cls)=>{const e=document.createElement(tag);if(value!==undefined)e.textContent=value;if(cls)e.className=cls;return e;};
@@ -108,4 +108,14 @@ document.getElementById("remote-start").addEventListener("click",()=>{
 });
 document.getElementById("stop-all").addEventListener("click",()=>{stopAll();urlInput.value="";entries=[];playlistGeneration++;playlist.replaceChildren(new Option("اختر قناة",""));document.getElementById("playlist-file").value="";authorized.checked=false;labStatus.textContent="أوقفت الجلسات ومسحت روابط القائمة من الذاكرة.";});
 window.addEventListener("pagehide",stopAll);
+const runButton=document.getElementById("synthetic-run"),runResult=document.getElementById("synthetic-result");
+runButton.addEventListener("click",async()=>{
+ runButton.disabled=true;runResult.textContent="اختبار محلي جارٍ؛ لا توجد اتصالات بالمصدر الحقيقي.";
+ try{
+  const r=await fetch("/api/synthetic-test",{method:"POST",headers:{"X-Blofy-Local":token},cache:"no-store"});
+  if(!r.ok)throw Error("HTTP "+r.status);
+  const d=await r.json();
+  runResult.textContent=d.cases?("150 مشاهدًا / قناة واحدة: "+(d.cases["1"]?"نجح":"لم ينجح")+" · 150 مشاهدًا / 16 قناة: "+(d.cases["16"]?"نجح":"لم ينجح")+" · "+(d.status==="pass"?"نجح الاختبار الاصطناعي":"الاختبار غير مكتمل أو فشل")):("تعذر الاختبار: "+(d.reason||d.status));
+ }catch(e){runResult.textContent="تعذر الاختبار المحلي: "+e.message;}finally{runButton.disabled=false;}
+});
 </script></body></html>
