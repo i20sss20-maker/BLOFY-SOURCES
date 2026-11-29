@@ -5,7 +5,7 @@
 :root{color-scheme:dark;--bg:#0e0c15;--card:#1a1625;--accent:#a68aff;--muted:#b2a9c3;--line:#342c47}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:#f5f1ff;font:15px system-ui,sans-serif}header,main{max-width:1250px;margin:auto;padding:24px}header{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--line);gap:12px;flex-wrap:wrap}h1{font-size:24px;margin:0;color:var(--accent)}h2{font-size:20px}p{color:var(--muted);line-height:1.8}button{font:inherit;background:#7953d8;border:0;color:white;padding:12px 20px;border-radius:10px;cursor:pointer}button:disabled{opacity:.5}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,450px),1fr));gap:18px}.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:22px;overflow:auto}.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}.stat{background:#211a31;border-radius:10px;padding:10px}.stat small{display:block;color:var(--muted)}.stat strong{font-size:22px;display:block;margin-top:6px;direction:ltr;text-align:right}table{width:100%;border-collapse:collapse;font-size:13px}td,th{padding:9px;border-bottom:1px solid var(--line);text-align:right}th{color:var(--muted)}.good{color:#7ce4b2}.warn{color:#ffbd82}code{direction:ltr;unicode-bidi:isolate}footer{color:var(--muted);padding:16px 0}#status{min-height:26px} 
 video{width:100%;aspect-ratio:16/9;background:#08070b;border-radius:10px}input,select{font:inherit;background:#211a31;color:white;border:1px solid var(--line);border-radius:8px;padding:9px;max-width:100%}.lab-controls{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:12px 0}.lab-controls label{display:block}.lab-tiles{margin-top:14px}.lab-tiles .card{padding:12px}.lab-info{font-size:13px;line-height:1.7;white-space:pre-wrap}.danger{background:#943e52}
 </style></head><body>
-<header><div><h1>BLOFY CONTROL CENTER</h1><p>مركز العمليات · تشخيص مباشر عند الطلب</p></div><button id="scan">فحص السيرفرين الآن</button></header>
+<header><div><h1>BLOFY CONTROL CENTER</h1><p>مركز العمليات · تشخيص مباشر عند الطلب</p></div><div class="lab-controls"><button id="scan">فحص السيرفرين الآن</button><button id="compare">اختبار 60 ثانية</button><button id="export" disabled>تصدير تقرير JSON</button></div></header>
 <main><p id="status" role="status">لم يبدأ الفحص. لا توجد مراقبة دورية أو تغييرات على الإنتاج.</p><div class="grid" id="servers"></div>
 <section class="card"><h2>STREAM LAB · مختبر البث</h2><p>حتى 4 ملفات فيديو محلية لاختبار المشغّل، أو جلسة واحدة لرابط HTTPS مصرح به. لا تُرسل الروابط إلى الخادم ولا تُحفظ. أوقف تشغيل المصدر في الأجهزة الأخرى قبل تجربة الرابط. دعم HLS يعتمد على المتصفح؛ الأكواد وXtream والتحميل الآلي لقوائم المصدر غير مفعّلة بعد.</p>
 <div class="lab-controls"><label>ملفات محلية <input id="media-files" type="file" accept="video/*" multiple></label><button id="local-start">تشغيل الملفات</button><button id="stop-all" class="danger">إيقاف الكل</button></div>
@@ -14,10 +14,26 @@ video{width:100%;aspect-ratio:16/9;background:#08070b;border-radius:10px}input,s
 <p id="lab-status" role="status"></p><div id="lab-tiles" class="grid lab-tiles"></div></section>
 <section class="card"><h2>CAPACITY LAB · اختبار تحمل اصطناعي</h2><p>اختبار محلي لـ150 مشاهدًا على قناة واحدة وعلى 16 قناة باستخدام مصادر محاكاة، دون فتح أي اتصال بمصدر حقيقي. يتطلب Node.js 22.</p><button id="synthetic-run">تشغيل اختبار 150 مشاهدًا</button><p id="synthetic-result" role="status">لم يُنفّذ الاختبار.</p></section><footer>العدادات تراكمية منذ بدء المحرك. الفروق بين الفحصين لا تعني قياس الصورة أو زمن البث من المصدر.</footer></main>
 <script nonce="__NONCE__">
-const token="__NONCE__";const root=document.getElementById("servers"),status=document.getElementById("status"),button=document.getElementById("scan");let previous={};
+const token="__NONCE__";const root=document.getElementById("servers"),status=document.getElementById("status"),button=document.getElementById("scan");let previous={},latest=null;
 const el=(tag,value,cls)=>{const e=document.createElement(tag);if(value!==undefined)e.textContent=value;if(cls)e.className=cls;return e;};
 const fmt=v=>v===null||v===undefined?"—":String(v);
 const metrics=[["القنوات","activeFeeds"],["المشاهدون","viewers"],["إعادة الاتصال","upstreamReconnects"],["انقطاع المنبع","sourceOutages"],["فصل المشاهدين","slowViewerDisconnects"],["رفض حصة المصدر","sourceLimitRejections"]];
+const messages={
+ collector_unavailable:"تعذر الاتصال بالمجمع؛ لا يمكن الحكم على السيرفر.",
+ health_not_ok:"فحص الصحة لم ينجح.",
+ need_same_process_baseline:"نحتاج لقطة أخرى من نفس عملية المحرك.",
+ upstream_response_ended:"انتهت استجابة تدفق المنبع. افحص سبب EOF قبل تعديل المشغل.",
+ check_source_quota_and_path:"توجد عدة قنوات نشطة؛ راجع السعة المصرح بها ومسار المنبع. لا يثبت ذلك تجاوز الحصة.",
+ downstream_backpressure:"رُصد فصل مشاهدين بسبب بطء الاستقبال.",
+ declared_source_limit_reached:"رُصد رفض وفق حصة المصدر المعلنة.",
+ local_capacity_rejection:"رُصد رفض سعة محلي.",
+ source_release_unconfirmed:"رُصد تأخر أو عدم تأكيد تحرير المصدر.",
+ source_outage_recorded:"سجل المحرك انقطاعًا للمصدر.",
+ reconnect_other_or_unknown:"رُصدت إعادة اتصال؛ راجع أسباب النقل الأخرى.",
+ pcr_boundary_backwards_not_video_proof:"رُصد رجوع PCR عبر حدود الجلسات؛ ليس إثباتًا لتكرار الصورة.",
+ no_new_listed_faults:"لم تظهر أخطاء جديدة ضمن المؤشرات المقاسة فقط.",
+ incomplete_metrics:"بعض المؤشرات غير متاحة؛ لا يمكن تأكيد الاستقرار."
+};
 function render(name,d){
  const card=el("section",undefined,"card");card.append(el("h2",name));
  if(d.error){card.append(el("p",d.error,"warn"));return card;}
@@ -30,10 +46,40 @@ function render(name,d){
  const tbl=el("table"),head=el("tr");for(const v of ["القناة","المشاهدون","إعادة الاتصال","PCR للخلف","سبب آخر خلل"])head.append(el("th",v));tbl.append(head);
  for(const c of d.channels||[]){const row=el("tr");for(const v of [c.channel,c.viewers,c.reconnects,c.clock?.backwardAcross,c.lastFailureReason])row.append(el("td",fmt(v)));tbl.append(row);}
  card.append(tbl);
+ if(d.diagnosis){card.append(el("h3","BLOFY DOCTOR · تشخيص قواعدي"));for(const k of d.diagnosis.findings||[])card.append(el("p",messages[k]||k,d.diagnosis.state==="warning"?"warn":""));}
  const reasons=Object.entries(d.failureReasons||{}).filter(([,n])=>n>0);for(const [k,v] of reasons)card.append(el("p",k+": "+v,"warn"));
  return card;
 }
-button.addEventListener("click",async()=>{button.disabled=true;status.textContent="جارٍ جلب اللقطة من السيرفرين…";try{const r=await fetch("/api/snapshot",{headers:{"X-Blofy-Local":token},cache:"no-store"});if(!r.ok)throw Error("HTTP "+r.status);const data=await r.json();root.replaceChildren(...Object.entries(data).map(([name,d])=>render(name,d)));previous=data;status.textContent="آخر فحص: "+new Date().toLocaleString("ar-SA");}catch(e){status.textContent="تعذر الفحص: "+e.message;}finally{button.disabled=false;}});
+const compare=document.getElementById("compare"),exportButton=document.getElementById("export");
+async function snapshot(){
+ const r=await fetch("/api/snapshot",{headers:{"X-Blofy-Local":token},cache:"no-store"});
+ if(!r.ok)throw Error("HTTP "+r.status);
+ const data=await r.json();
+ root.replaceChildren(...Object.entries(data).map(([name,d])=>render(name,d)));
+ previous=data;latest={collectedAt:new Date().toISOString(),scope:"transport snapshot; no decoded-video proof",servers:data};exportButton.disabled=false;
+ return latest;
+}
+async function scan(compareMode){
+ button.disabled=compare.disabled=true;
+ try{
+  status.textContent="جارٍ جلب اللقطة من السيرفرين…";
+  const first=await snapshot();
+  if(compareMode){
+   status.textContent="اختبار قراءة فقط لمدة 60 ثانية. أبقِ القنوات الحالية كما هي.";
+   await new Promise(resolve=>setTimeout(resolve,60000));
+   const last=await snapshot();
+   latest={scope:"two snapshots; transport counters only",first,last};
+  }
+  status.textContent="آخر فحص: "+new Date().toLocaleString("ar-SA");
+ }catch(e){status.textContent="تعذر الفحص: "+e.message;}finally{button.disabled=compare.disabled=false;}
+}
+button.addEventListener("click",()=>scan(false));
+compare.addEventListener("click",()=>scan(true));
+exportButton.addEventListener("click",()=>{
+ if(!latest)return;
+ const u=URL.createObjectURL(new Blob([JSON.stringify(latest,null,2)],{type:"application/json"}));
+ const a=el("a");a.href=u;a.download="blofy-diagnostics-"+Date.now()+".json";a.click();setTimeout(()=>URL.revokeObjectURL(u),1000);
+});
 
 const tiles=document.getElementById("lab-tiles"),labStatus=document.getElementById("lab-status"),urlInput=document.getElementById("media-url"),playlist=document.getElementById("playlist"),authorized=document.getElementById("authorized");
 let sessions=[],entries=[],playlistGeneration=0;
