@@ -60,3 +60,10 @@ test('provider refusal is not retried or passed as media',async()=>{
     plan,signal,openResume:async()=>{calls++;return new Response('denied',{status:403})}}),/relay_vod_resume_rejected/);
   assert.equal(calls,1);
 });
+
+test('unconfirmed old reader release prevents a second upstream request',async()=>{
+  const plan=vodResumePlan(response(0,5,6)),signal=new AbortController().signal;
+  const reader={read:async()=>{throw Error('reset')},cancel:async()=>{throw Error('release unknown')},releaseLock(){}};
+  await assert.rejects(collect({reader,first:Buffer.from('abc'),plan,signal,
+    openResume:async()=>{assert.fail('must not reconnect')}}),/relay_vod_release_unconfirmed/);
+});
