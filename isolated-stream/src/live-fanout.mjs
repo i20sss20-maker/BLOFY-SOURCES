@@ -23,6 +23,17 @@ export function relayRetryDelayMs(attempt,channelNumber,activeFeeds,reason='',me
   return Math.min(2000,base+offset);
 }
 
+// Bound cumulative upstream pacing across consecutive bursts, not just slices
+// of one burst. A slow sole viewer must not progressively delay a live feed.
+export function relayViewerPaceDeadline(row,now){
+  if(!Number.isFinite(row.viewerPaceWindowAt)||now<row.viewerPaceWindowAt||
+     now-row.viewerPaceWindowAt>=10000){
+    row.viewerPaceWindowAt=now;
+    row.viewerPaceWindowMs=0;
+  }
+  return now+Math.max(0,2000-(row.viewerPaceWindowMs||0));
+}
+
 export function createLiveFanout({
   fetchImpl=fetch,lookup,maxFeeds=8,maxViewersPerFeed=128,maxTotalViewers=maxFeeds*maxViewersPerFeed,
   minViewersToStart=1,
@@ -323,6 +334,7 @@ export function createLiveFanout({
       counters.viewerPaceWaitMs+=elapsed;
       counters.maxViewerPaceWaitMs=Math.max(counters.maxViewerPaceWaitMs,elapsed);
       row.viewerPaceWaitMs=(row.viewerPaceWaitMs||0)+elapsed;
+      row.viewerPaceWindowMs=(row.viewerPaceWindowMs||0)+elapsed;
       if(exhausted)counters.viewerPaceBudgetExhausted++;
     }
   }
@@ -348,7 +360,7 @@ export function createLiveFanout({
       if(row.controller.signal.aborted||feeds.get(row.key)!==row)return;
       const size=Math.min(sliceBytes,chunk.length-offset);
       if(row.viewers.size===1&&row.viewers.values().next().value.writableLength+size>maxViewerQueueBytes){
-        paceDeadline??=performance.now()+2000;
+        paceDeadline??=relayViewerPaceDeadline(row,performance.now());
         await paceSoleViewer(row,size,paceDeadline);
       }
       if(row.controller.signal.aborted||feeds.get(row.key)!==row)return;
