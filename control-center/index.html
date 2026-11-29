@@ -3,10 +3,15 @@
 <title>BLOFY Control Center</title>
 <style nonce="__NONCE__">
 :root{color-scheme:dark;--bg:#0e0c15;--card:#1a1625;--accent:#a68aff;--muted:#b2a9c3;--line:#342c47}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:#f5f1ff;font:15px system-ui,sans-serif}header,main{max-width:1250px;margin:auto;padding:24px}header{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--line);gap:12px;flex-wrap:wrap}h1{font-size:24px;margin:0;color:var(--accent)}h2{font-size:20px}p{color:var(--muted);line-height:1.8}button{font:inherit;background:#7953d8;border:0;color:white;padding:12px 20px;border-radius:10px;cursor:pointer}button:disabled{opacity:.5}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,450px),1fr));gap:18px}.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:22px;overflow:auto}.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}.stat{background:#211a31;border-radius:10px;padding:10px}.stat small{display:block;color:var(--muted)}.stat strong{font-size:22px;display:block;margin-top:6px;direction:ltr;text-align:right}table{width:100%;border-collapse:collapse;font-size:13px}td,th{padding:9px;border-bottom:1px solid var(--line);text-align:right}th{color:var(--muted)}.good{color:#7ce4b2}.warn{color:#ffbd82}code{direction:ltr;unicode-bidi:isolate}footer{color:var(--muted);padding:16px 0}#status{min-height:26px} 
+video{width:100%;aspect-ratio:16/9;background:#08070b;border-radius:10px}input,select{font:inherit;background:#211a31;color:white;border:1px solid var(--line);border-radius:8px;padding:9px;max-width:100%}.lab-controls{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:12px 0}.lab-controls label{display:block}.lab-tiles{margin-top:14px}.lab-tiles .card{padding:12px}.lab-info{font-size:13px;line-height:1.7;white-space:pre-wrap}.danger{background:#943e52}
 </style></head><body>
 <header><div><h1>BLOFY CONTROL CENTER</h1><p>مركز العمليات · تشخيص مباشر عند الطلب</p></div><button id="scan">فحص السيرفرين الآن</button></header>
 <main><p id="status" role="status">لم يبدأ الفحص. لا توجد مراقبة دورية أو تغييرات على الإنتاج.</p><div class="grid" id="servers"></div>
-<section class="card"><h2>STREAM LAB · مختبر البث</h2><p>المرحلة التالية: إضافة أكواد الاختبار وXtream وM3U عبر وسيط اختبار معزول، مع عرض الصورة والصوت وقياس تجمد الفيديو واستعادة البث. غير مفعّل في هذه النسخة.</p></section>
+<section class="card"><h2>STREAM LAB · مختبر البث</h2><p>حتى 4 ملفات فيديو محلية لاختبار المشغّل، أو جلسة واحدة لرابط HTTPS مصرح به. لا تُرسل الروابط إلى الخادم ولا تُحفظ. أوقف تشغيل المصدر في الأجهزة الأخرى قبل تجربة الرابط. دعم HLS يعتمد على المتصفح؛ الأكواد وXtream والتحميل الآلي لقوائم المصدر غير مفعّلة بعد.</p>
+<div class="lab-controls"><label>ملفات محلية <input id="media-files" type="file" accept="video/*" multiple></label><button id="local-start">تشغيل الملفات</button><button id="stop-all" class="danger">إيقاف الكل</button></div>
+<div class="lab-controls"><label>ملف M3U محلي <input id="playlist-file" type="file" accept=".m3u,.m3u8"></label><select id="playlist" aria-label="اختيار قناة"><option value="">اختر قناة</option></select></div>
+<div class="lab-controls"><label>رابط بث HTTPS <input id="media-url" type="password" autocomplete="off" spellcheck="false"></label><label><input id="authorized" type="checkbox"> لدي صلاحية تشغيل المصدر وسعة متاحة</label><button id="remote-start">اختبار الرابط</button></div>
+<p id="lab-status" role="status"></p><div id="lab-tiles" class="grid lab-tiles"></div></section>
 <footer>العدادات تراكمية منذ بدء المحرك. الفروق بين الفحصين لا تعني قياس الصورة أو زمن البث من المصدر.</footer></main>
 <script nonce="__NONCE__">
 const token="__NONCE__";const root=document.getElementById("servers"),status=document.getElementById("status"),button=document.getElementById("scan");let previous={};
@@ -29,4 +34,78 @@ function render(name,d){
  return card;
 }
 button.addEventListener("click",async()=>{button.disabled=true;status.textContent="جارٍ جلب اللقطة من السيرفرين…";try{const r=await fetch("/api/snapshot",{headers:{"X-Blofy-Local":token},cache:"no-store"});if(!r.ok)throw Error("HTTP "+r.status);const data=await r.json();root.replaceChildren(...Object.entries(data).map(([name,d])=>render(name,d)));previous=data;status.textContent="آخر فحص: "+new Date().toLocaleString("ar-SA");}catch(e){status.textContent="تعذر الفحص: "+e.message;}finally{button.disabled=false;}});
+
+const tiles=document.getElementById("lab-tiles"),labStatus=document.getElementById("lab-status"),urlInput=document.getElementById("media-url"),playlist=document.getElementById("playlist"),authorized=document.getElementById("authorized");
+let sessions=[],entries=[],playlistGeneration=0;
+const MAX_RUN_MS=5*60*1000;
+function stopAll(){
+ for(const s of sessions.splice(0)){clearInterval(s.timer);s.video.pause();s.video.removeAttribute("src");s.video.load();if(s.local)URL.revokeObjectURL(s.url);}
+ tiles.replaceChildren();
+}
+function safeMediaUrl(raw){
+ if(typeof raw!=="string"||raw.length>4096)return null;
+ try{const u=new URL(raw.trim());if(u.protocol!=="https:"||u.username||u.password||u.hash)return null;return u.href;}catch{return null;}
+}
+function parseM3U(text){
+ const list=[];let name="";
+ if(/^#EXT-X-/m.test(text))return list;
+ for(const raw of text.split(/\r?\n/)){
+  const line=raw.trim();if(!line)continue;
+  if(line.startsWith("#EXTINF:")){const p=line.indexOf(",");name=p<0?"":line.slice(p+1).trim().slice(0,160);continue;}
+  if(line.startsWith("#"))continue;
+  const url=safeMediaUrl(line);if(url&&list.length<500)list.push({name:name||"قناة "+(list.length+1),url});
+  name="";
+ }
+ return list;
+}
+document.getElementById("playlist-file").addEventListener("change",async e=>{
+ const generation=++playlistGeneration;const file=e.target.files[0];entries=[];playlist.replaceChildren(new Option("اختر قناة",""));urlInput.value="";
+ if(!file||file.size>1024*1024){labStatus.textContent="اختر قائمة محلية لا تتجاوز 1 MB.";return;}
+ try{const data=await file.text();if(generation!==playlistGeneration)return;entries=parseM3U(data);entries.forEach((item,i)=>playlist.add(new Option(item.name,String(i))));labStatus.textContent="عدد روابط HTTPS المقبولة: "+entries.length+" · اختر قناة واحدة.";}catch{labStatus.textContent="تعذر قراءة الملف.";}
+});
+playlist.addEventListener("change",()=>{urlInput.value=playlist.value===""?"":entries[Number(playlist.value)]?.url||"";});
+function startTile(url,label,local){
+ const box=el("div",undefined,"card"),video=el("video"),info=el("p",undefined,"lab-info");
+ video.controls=true;video.muted=true;video.playsInline=true;video.preload="none";
+ box.append(el("h3",label),video,info);tiles.append(box);
+ let started=null,waiting=null,stallCount=0,stallMs=0,lastTime=null,noProgressMs=0,lastTick=performance.now(),ended=false,firstPlayMs=null,seeks=0;
+ const begin=performance.now();
+ const s={video,url,local,timer:null};
+ function endWait(now){if(waiting!==null){stallMs+=now-waiting;waiting=null;}}
+ function report(){
+  const now=performance.now(),dt=Math.min(2000,now-lastTick);lastTick=now;
+  const active=!video.paused&&!video.ended&&!video.seeking;
+  if(active&&started!==null&&lastTime!==null&&video.currentTime<=lastTime+0.005)noProgressMs+=dt;
+  lastTime=video.currentTime;
+  const quality=video.getVideoPlaybackQuality?.();
+  info.textContent="الحالة: "+(video.error?"خطأ تشغيل "+video.error.code:ended?"انتهى الاختبار":video.paused?"متوقف":waiting!==null?"انتظار بيانات":"تشغيل")+
+    "\nأول تشغيل: "+(firstPlayMs===null?"—":Math.round(firstPlayMs)+" ms")+
+    " · انتظار: "+stallCount+" / "+Math.round(stallMs+(waiting===null?0:now-waiting))+" ms"+
+    "\nزمن عدم تقدم المشغّل (تقريبي): "+Math.round(noProgressMs)+" ms · انتقالات: "+seeks+
+    "\nالإطارات المفقودة: "+fmt(quality?.droppedVideoFrames)+" / "+fmt(quality?.totalVideoFrames)+
+    " · دقة الفيديو: "+video.videoWidth+"×"+video.videoHeight;
+  if(now-begin>=MAX_RUN_MS&&!ended){ended=true;endWait(now);video.pause();video.removeAttribute("src");video.load();clearInterval(s.timer);report();}
+ }
+ video.addEventListener("playing",()=>{const now=performance.now();if(started===null){started=now;firstPlayMs=now-begin;}endWait(now);});
+ video.addEventListener("waiting",()=>{if(!ended&&started!==null&&!video.paused&&!video.seeking&&waiting===null){waiting=performance.now();stallCount++;}});
+ video.addEventListener("pause",()=>endWait(performance.now()));
+ video.addEventListener("seeking",()=>{seeks++;endWait(performance.now());});
+ video.addEventListener("ended",()=>endWait(performance.now()));
+ video.addEventListener("error",report);
+ s.timer=setInterval(report,1000);sessions.push(s);video.src=url;video.play().catch(()=>{labStatus.textContent="اضغط تشغيل في المشغّل إذا منع المتصفح التشغيل التلقائي.";});report();
+}
+document.getElementById("local-start").addEventListener("click",()=>{
+ const files=[...document.getElementById("media-files").files].slice(0,4);
+ if(!files.length){labStatus.textContent="اختر ملف فيديو محلي أولاً.";return;}
+ stopAll();for(const [i,file] of files.entries())startTile(URL.createObjectURL(file),"ملف محلي "+(i+1),true);
+ labStatus.textContent="تشغيل محلي؛ حد الاختبار خمس دقائق.";
+});
+document.getElementById("remote-start").addEventListener("click",()=>{
+ const url=safeMediaUrl(urlInput.value);
+ if(!authorized.checked||!url){labStatus.textContent="يلزم تأكيد الصلاحية ورابط HTTPS صحيح.";return;}
+ stopAll();startTile(url,"جلسة اختبار مصدر واحدة",false);urlInput.value="";authorized.checked=false;
+ labStatus.textContent="اختبار مباشر من المتصفح، وليس عبر محرك BLOFY؛ حد الاختبار خمس دقائق.";
+});
+document.getElementById("stop-all").addEventListener("click",()=>{stopAll();urlInput.value="";entries=[];playlistGeneration++;playlist.replaceChildren(new Option("اختر قناة",""));document.getElementById("playlist-file").value="";authorized.checked=false;labStatus.textContent="أوقفت الجلسات ومسحت روابط القائمة من الذاكرة.";});
+window.addEventListener("pagehide",stopAll);
 </script></body></html>
