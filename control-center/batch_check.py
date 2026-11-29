@@ -17,7 +17,7 @@ from browser_lab import WEB_URL, VIDEO_SAMPLE
 from browser_qoe import ProgressTracker
 
 ORIGIN="https://tv.blofyplayer.com"
-BLOFY_HOST="https://x.blofyplayer.com"
+BLOFY_HOST="https://y.blofyplayer.com"
 MAX_ACCOUNTS=30
 DEFAULT_HOME=Path(os.environ.get("LOCALAPPDATA",str(Path.home())))/"BLOFY-Control"
 
@@ -42,12 +42,13 @@ def load_accounts(path):
             entry["code"]=code
         elif mode=="xtream":
             host=field("host",512).rstrip("/")
+            if host=="https://y.blofyplayer.com:443":host=BLOFY_HOST
             if host!=BLOFY_HOST:raise ValueError("Entry "+str(i)+": only official BLOFY HTTPS host supported in this release")
             entry.update(host=host,username=field("username"),password=field("password"))
         elif mode=="m3u":
             url=field("url",2048)
             u=urlsplit(url)
-            if u.scheme!="https" or u.netloc!="x.blofyplayer.com" or u.path!="/get.php" or u.fragment or not u.query:
+            if u.scheme!="https" or u.netloc not in ("y.blofyplayer.com","y.blofyplayer.com:443") or u.path!="/get.php" or u.fragment or not u.query:
                 raise ValueError("Entry "+str(i)+": only official BLOFY M3U supported")
             entry["url"]=url
         else:raise ValueError("Unknown mode in entry "+str(i))
