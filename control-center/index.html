@@ -169,7 +169,7 @@ async function webAction(action){
   webActive=["opening","running","busy","stopping"].includes(d.status);
   const labels={opening:"فتح المتصفح",running:"جلسة مفتوحة",stopped:"أُغلقت الجلسة",stopping:"جارٍ الإغلاق",busy:"جلسة موجودة بالفعل",idle:"لا توجد جلسة",unavailable:"المتطلبات غير مثبتة",error:"تعذر تشغيل المختبر"};
   webResult.textContent=(labels[d.status]||d.status)+(d.reason?" · "+d.reason:"")+(d.secondsRemaining!==undefined?" · متبقي "+d.secondsRemaining+" ثانية":"");
-  for(const [i,v] of (d.videos||[]).entries())webResult.textContent+="\nمشغل "+(i+1)+" · "+(v.error?"خطأ "+v.error:v.paused?"متوقف":v.seeking?"انتقال":v.readyState<3?"انتظار":"تشغيل")+" · "+v.width+"×"+v.height+" · موضع "+fmt(v.currentTime)+" ث · إطارات مفقودة "+fmt(v.droppedFrames)+"/"+fmt(v.totalFrames);
+  for(const [i,v] of (d.videos||[]).entries())webResult.textContent+="\nمشغل "+(i+1)+" · "+(v.error?"خطأ "+v.error:v.paused?"متوقف":v.seeking?"انتقال":v.readyState<3?"انتظار":"تشغيل")+" · "+v.width+"×"+v.height+" · موضع "+fmt(v.currentTime)+" ث · إطارات مفقودة "+fmt(v.droppedFrames)+"/"+fmt(v.totalFrames)+" · عدم تقدم عداد الإطارات (تقريبي): "+fmt(v.qoe?.noFrameProgressMs)+" ms · انتظار: "+fmt(v.qoe?.waitingMs)+" ms · رجوع الموضع: "+fmt(v.qoe?.backwardPositionEvents);
   if(action==="status"&&d.status==="running"&&!d.videos?.length)webResult.textContent+="\nلم يظهر عنصر فيديو بعد. سجل الدخول واختر قناة في النافذة المفتوحة.";
  }catch(e){webResult.textContent="تعذر الاتصال بالمختبر: "+e.message;}finally{webBusy=false;webStart.disabled=webStop.disabled=webCheck.disabled=false;}
 }
