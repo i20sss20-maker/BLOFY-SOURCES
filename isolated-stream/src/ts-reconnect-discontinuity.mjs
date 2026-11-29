@@ -13,7 +13,12 @@ export function createTsReconnectDiscontinuity({mark=true}={}){
   const parts=[];let start=0,p=0;
   for(;p+PACKET<=data.length;p+=PACKET){
    const pid=((data[p+1]&31)<<8)|data[p+2],control=(data[p+3]>>4)&3;
-   if(data[p]!==0x47||control===0||(control&2)&&data[p+4]>183){
+   // Adaptation-only packets must fill the entire packet; adaptation plus
+   // payload must leave at least one payload byte. Never mark malformed TS.
+   const adaptationLength=data[p+4];
+   if(data[p]!==0x47||control===0||
+      (control===2&&adaptationLength!==183)||
+      (control===3&&adaptationLength>182)){
     // Unexpected layout: preserve bytes and stop changing this session.
     passthrough=true;break;
    }
