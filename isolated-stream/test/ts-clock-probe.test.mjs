@@ -48,3 +48,12 @@ test('30 virtual hours of continuous PCR crosses natural wrap without false jump
  assert.equal(s.backwardAcross,0);
  assert.equal(s.forwardAcross,0);
 });
+
+test('malformed PCR reserved bits, extension and adaptation length do not poison clock baseline',()=>{
+ const probe=createTsClockProbe();probe.beginSession();
+ const reserved=pcr(9000000),extension=pcr(9000000),length=pcr(9000000);
+ reserved[10]&=~2;extension[10]|=1;extension[11]=255;length[4]=7;
+ probe.push(Buffer.concat([pcr(90000),reserved,extension,length,pcr(180000)]));
+ const s=probe.summary();
+ assert.equal(s.samples,2);assert.equal(s.forwardWithin,0);assert.equal(s.backwardWithin,0);
+});
