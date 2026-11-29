@@ -18,7 +18,7 @@ function render(name,d){
  if(d.error){card.append(el("p",d.error,"warn"));return card;}
  card.append(el("p",(d.ok?"متصل":"غير سليم")+" · "+fmt(d.version),d.ok?"good":"warn"));
  const grid=el("div",undefined,"stats"),old=previous[name];
- for(const [label,key] of metrics){const box=el("div",undefined,"stat"),v=d.metrics[key];box.append(el("small",label),el("strong",fmt(v)));if(old&&old.version===d.version&&Number.isFinite(v)&&Number.isFinite(old.metrics?.[key])&&v>=old.metrics[key]&& !["activeFeeds","viewers"].includes(key))box.append(el("small","الفرق: +"+(v-old.metrics[key])));grid.append(box);}
+ for(const [label,key] of metrics){const box=el("div",undefined,"stat"),v=d.metrics[key];box.append(el("small",label),el("strong",fmt(v)));if(old&&old.instance===d.instance&&old.version===d.version&&Number.isFinite(v)&&Number.isFinite(old.metrics?.[key])&&v>=old.metrics[key]&& !["activeFeeds","viewers"].includes(key))box.append(el("small","الفرق: +"+(v-old.metrics[key])));grid.append(box);}
  card.append(grid);const available=d.memoryKiB?.MemAvailable,total=d.memoryKiB?.MemTotal;
  card.append(el("p","CPU: "+fmt(d.cpuCount)+" · Load: "+(d.load||[]).map(x=>x.toFixed(2)).join(" / ")+" · RAM متاحة: "+(total?Math.round(available/total*100)+"%":"—")+" · سجل تحرير معلق: "+fmt(d.pendingCleanup)));
  card.append(el("p","بدء البيانات p95: "+fmt(d.latency?.admissionToFirstBytes?.p95Ms)+" ms · الاستعادة p95: "+fmt(d.latency?.lastBytesToRecoveredBytes?.p95Ms)+" ms"));
