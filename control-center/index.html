@@ -12,7 +12,7 @@ video{width:100%;aspect-ratio:16/9;background:#08070b;border-radius:10px}input,s
 <div class="lab-controls"><label>ملف M3U محلي <input id="playlist-file" type="file" accept=".m3u,.m3u8"></label><select id="playlist" aria-label="اختيار قناة"><option value="">اختر قناة</option></select></div>
 <div class="lab-controls"><label>رابط بث HTTPS <input id="media-url" type="password" autocomplete="off" spellcheck="false"></label><label><input id="authorized" type="checkbox"> لدي صلاحية تشغيل المصدر وسعة متاحة</label><button id="remote-start">اختبار الرابط</button></div>
 <p id="lab-status" role="status"></p><div id="lab-tiles" class="grid lab-tiles"></div></section>
-<section class="card"><h2>CAPACITY LAB · اختبار تحمل اصطناعي</h2><p>اختبار محلي لـ150 مشاهدًا على قناة واحدة وعلى 16 قناة باستخدام مصادر محاكاة، دون فتح أي اتصال بمصدر حقيقي. يتطلب Node.js 22.</p><button id="synthetic-run">تشغيل اختبار 150 مشاهدًا</button><p id="synthetic-result" role="status">لم يُنفّذ الاختبار.</p></section><footer>العدادات تراكمية منذ بدء المحرك. الفروق بين الفحصين لا تعني قياس الصورة أو زمن البث من المصدر.</footer></main>
+<section class="card"><h2>WEB LAB · اختبار مشغل BLOFY الرسمي</h2><p>يفتح نافذة Chromium منفصلة على موقع بلوفي الرسمي. أدخل كودًا تجريبيًا أو Xtream أو M3U في واجهة الموقع نفسه، وفق طرق الدخول المتاحة. استخدم اشتراك اختبار مخصصًا؛ قد يرتبط الكود بالجهاز. جلسة واحدة فقط، ولا تختبر بالتزامن مع مصادر أخرى على الحساب نفسه. النافذة مستقلة عن الداشبورد ولا تُقرأ بيانات الدخول.</p><div class="lab-controls"><label><input type="checkbox" id="web-authorized"> اشتراك اختبار مصرح به، لا توجد جلسات متعارضة</label><button id="web-start">فتح مختبر الويب</button><button id="web-stop" class="danger">إغلاق المختبر</button><button id="web-check">قراءة حالة المشغل</button></div><p id="web-result" class="lab-info" role="status">لم يُفتح المختبر.</p></section><section class="card"><h2>CAPACITY LAB · اختبار تحمل اصطناعي</h2><p>اختبار محلي لـ150 مشاهدًا على قناة واحدة وعلى 16 قناة باستخدام مصادر محاكاة، دون فتح أي اتصال بمصدر حقيقي. يتطلب Node.js 22.</p><button id="synthetic-run">تشغيل اختبار 150 مشاهدًا</button><p id="synthetic-result" role="status">لم يُنفّذ الاختبار.</p></section><footer>العدادات تراكمية منذ بدء المحرك. الفروق بين الفحصين لا تعني قياس الصورة أو زمن البث من المصدر.</footer></main>
 <script nonce="__NONCE__">
 const token="__NONCE__";const root=document.getElementById("servers"),status=document.getElementById("status"),button=document.getElementById("scan");let previous={},latest=null;
 const el=(tag,value,cls)=>{const e=document.createElement(tag);if(value!==undefined)e.textContent=value;if(cls)e.className=cls;return e;};
@@ -148,12 +148,35 @@ document.getElementById("local-start").addEventListener("click",()=>{
 });
 document.getElementById("remote-start").addEventListener("click",()=>{
  const url=safeMediaUrl(urlInput.value);
+ if(webActive){labStatus.textContent="أغلق مختبر الويب أولاً وتأكد من توقفه.";return;}
  if(!authorized.checked||!url){labStatus.textContent="يلزم تأكيد الصلاحية ورابط HTTPS صحيح.";return;}
  stopAll();startTile(url,"جلسة اختبار مصدر واحدة",false);urlInput.value="";authorized.checked=false;
  labStatus.textContent="اختبار مباشر من المتصفح، وليس عبر محرك BLOFY؛ حد الاختبار خمس دقائق.";
 });
 document.getElementById("stop-all").addEventListener("click",()=>{stopAll();urlInput.value="";entries=[];playlistGeneration++;playlist.replaceChildren(new Option("اختر قناة",""));document.getElementById("playlist-file").value="";authorized.checked=false;labStatus.textContent="أوقفت الجلسات ومسحت روابط القائمة من الذاكرة.";});
 window.addEventListener("pagehide",stopAll);
+const webResult=document.getElementById("web-result"),webStart=document.getElementById("web-start"),webStop=document.getElementById("web-stop"),webCheck=document.getElementById("web-check");
+let webBusy=false,webActive=false;
+async function webAction(action){
+ if(webBusy)return;
+ if(action==="start"&&!document.getElementById("web-authorized").checked){webResult.textContent="أكد صلاحية اشتراك الاختبار أولاً.";return;}
+ webBusy=true;webStart.disabled=webStop.disabled=webCheck.disabled=true;
+ try{
+  if(action==="start"){stopAll();document.getElementById("web-authorized").checked=false;}
+  const r=await fetch("/api/browser-"+action,{method:action==="status"?"GET":"POST",headers:{"X-Blofy-Local":token},cache:"no-store"});
+  if(!r.ok)throw Error("HTTP "+r.status);
+  const d=await r.json();
+  webActive=["opening","running","busy","stopping"].includes(d.status);
+  const labels={opening:"فتح المتصفح",running:"جلسة مفتوحة",stopped:"أُغلقت الجلسة",stopping:"جارٍ الإغلاق",busy:"جلسة موجودة بالفعل",idle:"لا توجد جلسة",unavailable:"المتطلبات غير مثبتة",error:"تعذر تشغيل المختبر"};
+  webResult.textContent=(labels[d.status]||d.status)+(d.reason?" · "+d.reason:"")+(d.secondsRemaining!==undefined?" · متبقي "+d.secondsRemaining+" ثانية":"");
+  for(const [i,v] of (d.videos||[]).entries())webResult.textContent+="\nمشغل "+(i+1)+" · "+(v.error?"خطأ "+v.error:v.paused?"متوقف":v.seeking?"انتقال":v.readyState<3?"انتظار":"تشغيل")+" · "+v.width+"×"+v.height+" · موضع "+fmt(v.currentTime)+" ث · إطارات مفقودة "+fmt(v.droppedFrames)+"/"+fmt(v.totalFrames);
+  if(action==="status"&&d.status==="running"&&!d.videos?.length)webResult.textContent+="\nلم يظهر عنصر فيديو بعد. سجل الدخول واختر قناة في النافذة المفتوحة.";
+ }catch(e){webResult.textContent="تعذر الاتصال بالمختبر: "+e.message;}finally{webBusy=false;webStart.disabled=webStop.disabled=webCheck.disabled=false;}
+}
+webStart.addEventListener("click",()=>webAction("start"));
+webStop.addEventListener("click",()=>webAction("stop"));
+webCheck.addEventListener("click",()=>webAction("status"));
+
 const runButton=document.getElementById("synthetic-run"),runResult=document.getElementById("synthetic-result");
 runButton.addEventListener("click",async()=>{
  runButton.disabled=true;runResult.textContent="اختبار محلي جارٍ؛ لا توجد اتصالات بالمصدر الحقيقي.";
