@@ -53,9 +53,9 @@ async function readBounded(response,{limitBytes=48*1024,firstBytesOnly=false}={}
 }
 export async function verifyRestreamSmoke(originInput,{
   fetchImpl=fetch,timeoutMs=12000,wait=ms=>new Promise(r=>setTimeout(r,ms)),
-  pathName='smoke',signal
+  pathName='smoke',signal,allowLocalStage=false
 }={}){
-  const origin=normalizePrivateRestreamOrigin(originInput);
+  const origin=normalizePrivateRestreamOrigin(originInput,{allowLocalStage});
   if(!['smoke','blofy-demo'].includes(pathName)&&!/^live-[a-f0-9]{12}$/.test(pathName))
     return {ok:false,stage:'configuration',code:'restream_path_not_permitted',mediaVerified:false};
   const pathPrefix='/'+pathName+'/';
