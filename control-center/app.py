@@ -13,6 +13,7 @@ import secrets
 import subprocess
 import threading
 from urllib.parse import urlsplit
+from synthetic_lab import run_synthetic
 
 HOSTS = {"HostBrr": "77.90.2.179", "Linode": "172.239.239.142"}
 REMOTE = r'''
@@ -60,6 +61,7 @@ def collect(host, key):
 
 def make_handler(key, token, port):
     lock=threading.Lock()
+    lab_lock=threading.Lock()
     html=Path(__file__).with_name("index.html").read_text(encoding="utf-8")
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self,*args): pass
@@ -74,6 +76,20 @@ def make_handler(key, token, port):
             self.send_header("Content-Security-Policy","default-src 'none'; script-src 'nonce-"+token+"'; style-src 'nonce-"+token+"'; connect-src 'self'; media-src blob: https:; frame-ancestors 'none'; base-uri 'none'")
             self.end_headers()
             self.wfile.write(body)
+        def do_POST(self):
+            if (self.headers.get("Host") != "127.0.0.1:"+str(port)
+                or self.path!="/api/synthetic-test"
+                or not secrets.compare_digest(self.headers.get("X-Blofy-Local",""),token)):
+                return self.respond(403,b"Forbidden","text/plain")
+            if self.headers.get("Transfer-Encoding") or self.headers.get("Content-Length","0")!="0":
+                return self.respond(400,b"Unexpected body","text/plain")
+            if not lab_lock.acquire(blocking=False):
+                return self.respond(429,b"Busy","text/plain")
+            try:
+                data=run_synthetic()
+                return self.respond(200,json.dumps(data,allow_nan=False).encode(),"application/json")
+            finally:
+                lab_lock.release()
         def do_GET(self):
             if self.headers.get("Host") != "127.0.0.1:"+str(port):
                 return self.respond(403,b"Forbidden","text/plain")
