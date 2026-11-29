@@ -28,3 +28,4 @@ jobs:
       - run: python control-center/browser_smoke.py
       - run: python control-center/dashboard_smoke.py
       - run: python control-center/batch_smoke.py
+      - run: python control-center/parallel_smoke.py
