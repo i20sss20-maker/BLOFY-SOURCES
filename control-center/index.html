@@ -48,6 +48,12 @@ function render(name,d){
  const tbl=el("table"),head=el("tr");for(const v of ["القناة","المشاهدون","إعادة الاتصال","PCR للخلف","سبب آخر خلل"])head.append(el("th",v));tbl.append(head);
  for(const c of d.channels||[]){const row=el("tr");for(const v of [c.channel,c.viewers,c.reconnects,c.clock?.backwardAcross,c.lastFailureReason])row.append(el("td",fmt(v)));tbl.append(row);}
  card.append(tbl);
+ card.append(el("h3","AUDIO CENTER · فحص نقل الصوت"));
+ for(const c of d.channels||[]){const a=c.audio||{};card.append(el("p","قناة "+c.channel+" · "+(a.audioCodecs||[]).join("/")+" · حزم صوت: "+fmt(a.audioPayloadPackets)+" · فجوات: "+fmt(a.audioContinuityGaps)+" · أخطاء نقل: "+fmt(a.audioTransportErrorPackets)));}
+ card.append(el("p","وجود مسار الصوت وحزمه لا يثبت سماع صوت سليم."));
+ card.append(el("h3","SOURCE CENTER · مجموعات المنبع"));
+ if(!d.sourceScope)card.append(el("p","بيانات مجموعات المصدر غير متاحة في المحرك الحالي."));
+ else{for(const [i,g] of (d.sourceScope.groups||[]).entries())card.append(el("p","مجموعة "+(i+1)+" · قنوات "+fmt(g.activeFeeds)+" · مشاهدون "+fmt(g.viewers)+" · حصة معلنة "+fmt(g.declaredQuota)));card.append(el("p","قنوات دون مجموعة: "+fmt(d.sourceScope.unscopedFeeds)+" · الحصة المعلنة ليست إثباتًا لسعة المنبع."));}
  const sec=d.security||{};
  const labelBool=v=>v===true?"مفعّل":v===false?"غير مفعّل":"غير متاح";
  card.append(el("h3","SECURITY CENTER · فحص الحماية"));
