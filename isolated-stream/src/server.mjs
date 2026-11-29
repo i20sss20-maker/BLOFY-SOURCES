@@ -61,16 +61,19 @@ function authorized(header,expected){
   const actual=Buffer.from(header.slice(7)),secret=Buffer.from(expected);
   return actual.length===secret.length&&timingSafeEqual(actual,secret);
 }
-function safeEnvironment({port,engineUrl}){
+function safeEnvironment({port,engineUrl,localMediaStage}){
   const n=Number(port??3000);
   if(!Number.isInteger(n)||n<1024||n>65535)throw new Error('blofy_stream_port_invalid');
-  const origin=normalizePrivateRestreamOrigin(engineUrl??DEFAULT_ENGINE);
-  if(origin!=='http://blofy-stream-media.railway.internal:8888')
+  const origin=normalizePrivateRestreamOrigin(engineUrl??DEFAULT_ENGINE,{allowLocalStage:localMediaStage});
+  if(localMediaStage===true && origin!=='http://127.0.0.1:8888')
+    throw new Error('blofy_stream_local_stage_requires_loopback');
+  if(origin!==DEFAULT_ENGINE && !(localMediaStage===true && origin==='http://127.0.0.1:8888'))
     throw new Error('blofy_stream_media_origin_not_private_peer');
   return {port:n,origin};
 }
 export function createStreamServer({
   engineUrl=DEFAULT_ENGINE,
+  localMediaStage=false,
   adminToken='',
   operatorProxyToken='',
   relaySharedToken='',
@@ -94,7 +97,7 @@ export function createStreamServer({
   port=3000,
   log=console
 }={}){
-  const cfg=safeEnvironment({port,engineUrl});
+  const cfg=safeEnvironment({port,engineUrl,localMediaStage});
   const relayBroker=createRelayBroker({sharedToken:relaySharedToken,
     fetchImpl:relayFetchImpl,lookup:relayLookup,
     redirectSourceOrigin:relayRedirectSourceOrigin,
@@ -129,7 +132,7 @@ export function createStreamServer({
     if(checking)return {ok:false,code:'canary_in_progress',realSourceVerified:false};
     checking=true;checkedAt=Date.now();
     try{
-      const report=await verifyRestreamSmoke(cfg.origin,{fetchImpl});
+      const report=await verifyRestreamSmoke(cfg.origin,{fetchImpl,allowLocalStage:localMediaStage});
       lastCanary=report;
       return report;
     }finally{checking=false;}
@@ -213,7 +216,7 @@ export function createStreamServer({
       return {status:report.ok?200:503,body:report};
     },
     runDemoProbe:async()=>{
-      const report=await verifyRestreamSmoke(cfg.origin,{fetchImpl,pathName:'blofy-demo'});
+      const report=await verifyRestreamSmoke(cfg.origin,{fetchImpl,pathName:'blofy-demo',allowLocalStage:localMediaStage});
       return {status:report.ok?200:503,body:{...report,
         customerTrafficChanged:false,realSourceVerified:false}};
     }
@@ -397,6 +400,7 @@ export function createStreamServer({
 if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href){
   const service=createStreamServer({
     engineUrl:process.env.BLOFY_RESTREAM_ENGINE_URL||DEFAULT_ENGINE,
+    localMediaStage:process.env.BLOFY_STREAM_LOCAL_MEDIA_STAGE==='1',
     adminToken:process.env.BLOFY_STREAM_ADMIN_TOKEN||'',
     operatorProxyToken:process.env.BLOFY_STREAM_OPERATOR_PROXY_TOKEN||'',
     relaySharedToken:process.env.BLOFY_STREAM_RELAY_SHARED_TOKEN||'',
