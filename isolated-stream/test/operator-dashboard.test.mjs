@@ -567,3 +567,20 @@ test('original STREAM admin remains navigable to entire BLOFY website from same-
     assert.doesNotMatch(html,/<iframe\s/i);
   });
 });
+
+
+test('operator overview uses the same explicitly configured isolated bridge as STREAM',async()=>{
+ const calls=[];
+ const bridgeSecret='migration-bridge-test-key-more-than-forty-characters';
+ await withServer({adminToken:secret,unifiedSecret:bridgeSecret,unifiedOrigin:'http://127.0.0.1:18083',fetchImpl:async(url,init)=>{
+  calls.push({url:String(url),auth:init.headers.authorization});
+  return new Response(JSON.stringify({ok:true,totals:{servers:1}}),{status:200});
+ }},async base=>{
+  assert.equal((await fetch(base+'/operator/api/overview')).status,401);
+  assert.equal(calls.length,0);
+  const r=await fetch(base+'/operator/api/overview',{headers:{authorization:auth}});
+  assert.equal(r.status,200);
+  assert.equal((await r.json()).totals.servers,1);
+  assert.deepEqual(calls,[{url:'http://127.0.0.1:18083/internal/blofy-stream/overview',auth:'Bearer '+bridgeSecret}]);
+ });
+});
