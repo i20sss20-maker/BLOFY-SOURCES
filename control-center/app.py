@@ -44,12 +44,42 @@ for line in open("/proc/meminfo"):
     if k in ("MemTotal","MemAvailable"):mem[k]=int(v.split()[0])
 journal=env.get("BLOFY_RELAY_CLEANUP_JOURNAL_DIR","")
 out={"ok":d.get("ok") is True,"version":os.path.basename(os.readlink("/proc/"+p+"/cwd")),"instance":open("/proc/sys/kernel/random/boot_id").read().strip()+":"+p+":"+open("/proc/"+p+"/stat").read().rsplit(")",1)[1].split()[19],"restarts":int(run("systemctl","show",unit,"-p","NRestarts","--value")),"cpuCount":os.cpu_count(),"load":os.getloadavg(),"memoryKiB":mem,"diskFreeBytes":shutil.disk_usage("/").free,"direct":d.get("activeDirectMediaClients"),"metrics":{k:f.get(k) for k in keys},"failureReasons":{k:f.get("failureReasons",{}).get(k,0) for k in reason_keys},"latency":f.get("mediaLatency"),"channels":channels,"pendingCleanup":sum(x.startswith(("close-","abandon-")) for x in os.listdir(journal)) if os.path.isdir(journal) else None}
+# Read-only security observations; do not expose rule lists, keys or IPs.
+def safe_run(*args):
+    try:return run(*args)
+    except (OSError,subprocess.SubprocessError):return None
+ufw=safe_run("ufw","status")
+ssh=safe_run("sshd","-T")
+security={"ufwActive":None,"sshPasswordAuthentication":None,"sshRootLogin":None,"sshPubkeyAuthentication":None,"fail2banActive":None,"failedUnits":None}
+if ufw is not None:
+    security["ufwActive"]=ufw.splitlines()[0].strip()=="Status: active" if ufw.splitlines() else None
+if ssh is not None:
+    settings=dict(line.split(None,1) for line in ssh.splitlines() if len(line.split(None,1))==2)
+    for field,key,allowed in (("sshPasswordAuthentication","passwordauthentication",("yes","no")),("sshRootLogin","permitrootlogin",("yes","no","prohibit-password","without-password","forced-commands-only")),("sshPubkeyAuthentication","pubkeyauthentication",("yes","no"))):
+        value=settings.get(key)
+        security[field]=value if value in allowed else None
+try:
+    result=subprocess.run(["systemctl","is-active","fail2ban"],capture_output=True,text=True,timeout=3)
+    state=result.stdout.strip()
+    security["fail2banActive"]=state=="active" if state in ("active","inactive","failed") else None
+except (OSError,subprocess.SubprocessError):pass
+failed=safe_run("systemctl","--failed","--no-legend","--plain","--no-pager")
+if failed is not None:security["failedUnits"]=len([line for line in failed.splitlines() if line.strip()])
+out["security"]=security
+# OS-wide TCP counters are cumulative, not a per-channel diagnosis.
+out["tcp"]={}
+try:
+    lines=[line.split()[1:] for line in open("/proc/net/snmp") if line.startswith("Tcp:")]
+    if len(lines)==2:
+        stats=dict(zip(*lines))
+        out["tcp"]={k:int(stats[k]) for k in ("RetransSegs","OutSegs","InSegs","EstabResets","CurrEstab") if k in stats}
+except (OSError,ValueError):pass
 print(json.dumps(out,allow_nan=False))
 '''
 
 def collect(host, key):
     try:
-        proc = subprocess.run(["ssh","-T","-o","BatchMode=yes","-o","StrictHostKeyChecking=yes","-o","ConnectTimeout=6","-o","IdentitiesOnly=yes","-i",str(key),"root@"+host,"python3 -"],input=REMOTE,text=True,capture_output=True,timeout=18)
+        proc = subprocess.run(["ssh","-T","-o","BatchMode=yes","-o","StrictHostKeyChecking=yes","-o","ConnectTimeout=6","-o","IdentitiesOnly=yes","-i",str(key),"root@"+host,"python3 -"],input=REMOTE,text=True,capture_output=True,timeout=40)
         if proc.returncode != 0:
             return {"error":"SSH/collector failed; verify key agent, known host and service."}
         if len(proc.stdout)>512000:
