@@ -304,3 +304,16 @@ test('bridge preserves split UTF-8 Arabic metadata in a valid bounded JSON respo
  const result=await client.overview();
  assert.equal(result.status,200);assert.deepEqual(result.body,expected);
 });
+
+
+test('isolated migration bridge permits only the pinned loopback peer',async()=>{
+ const seen=[];
+ const client=createUnifiedPortalClient({secret,origin:'http://127.0.0.1:18083',fetchImpl:async(url,init)=>{
+   seen.push({url:String(url),redirect:init.redirect,authorization:init.headers.authorization});
+   return new Response(JSON.stringify({ok:true}),{status:200});
+ }});
+ assert.equal((await client.ownerAdminReadiness()).status,200);
+ assert.deepEqual(seen,[{url:'http://127.0.0.1:18083/internal/blofy-stream/ops/admin-readiness',redirect:'manual',authorization:'Bearer '+secret}]);
+ for(const origin of ['http://localhost:18083','http://127.0.0.1:18084','http://169.254.169.254','https://example.com','http://127.0.0.1:18083/','http://127.0.0.1:18083@evil.example'])
+   assert.throws(()=>createUnifiedPortalClient({secret,origin}),/unified_bridge_invalid_configured_origin/);
+});
