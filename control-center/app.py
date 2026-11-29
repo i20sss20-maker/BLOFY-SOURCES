@@ -1,6 +1,6 @@
 """Local, on-demand BLOFY operations dashboard. Python 3.10+, OpenSSH.
 
-No upstream requests, no subscription secrets, no production writes.
+No server-side upstream media requests, no subscription secrets, no production writes.
 SSH uses the operator's existing key/agent and strict known-host verification.
 """
 import argparse
@@ -70,7 +70,8 @@ def make_handler(key, token, port):
             self.send_header("Cache-Control","no-store")
             self.send_header("X-Content-Type-Options","nosniff")
             self.send_header("X-Frame-Options","DENY")
-            self.send_header("Content-Security-Policy","default-src 'none'; script-src 'nonce-"+token+"'; style-src 'nonce-"+token+"'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+            self.send_header("Referrer-Policy","no-referrer")
+            self.send_header("Content-Security-Policy","default-src 'none'; script-src 'nonce-"+token+"'; style-src 'nonce-"+token+"'; connect-src 'self'; media-src blob: https:; frame-ancestors 'none'; base-uri 'none'")
             self.end_headers()
             self.wfile.write(body)
         def do_GET(self):
