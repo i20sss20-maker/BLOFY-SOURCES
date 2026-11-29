@@ -19,10 +19,10 @@ class LocalDashboardTests(unittest.TestCase):
         self.server.server_close()
         self.thread.join()
 
-    def get(self,path,headers=None):
+    def get(self,path,headers=None,method="GET",body=None):
         c=http.client.HTTPConnection("127.0.0.1",self.port,timeout=4)
         try:
-            c.request("GET",path,headers=headers or {})
+            c.request(method,path,body=body,headers=headers or {})
             r=c.getresponse()
             return r.status,dict(r.getheaders()),r.read()
         finally:
@@ -50,5 +50,16 @@ class LocalDashboardTests(unittest.TestCase):
         self.assertEqual(set(json.loads(body)),set(app.HOSTS))
         self.assertEqual(collector.call_count,2)
         self.assertEqual({x.args[0] for x in collector.call_args_list},set(app.HOSTS.values()))
+
+    @patch("app.run_synthetic",return_value={"status":"pass"})
+    def test_synthetic_requires_token_and_no_body(self,runner):
+        self.assertEqual(self.get("/api/synthetic-test",method="POST")[0],403)
+        headers={"X-Blofy-Local":self.token}
+        self.assertEqual(self.get("/api/synthetic-test",headers,"POST",b"{}")[0],400)
+        runner.assert_not_called()
+        status,_,body=self.get("/api/synthetic-test",headers,"POST")
+        self.assertEqual(status,200)
+        self.assertEqual(json.loads(body),{"status":"pass"})
+        runner.assert_called_once_with()
 
 if __name__=="__main__": unittest.main()
