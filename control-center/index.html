@@ -12,7 +12,9 @@ video{width:100%;aspect-ratio:16/9;background:#08070b;border-radius:10px}input,s
 <div class="lab-controls"><label>ملف M3U محلي <input id="playlist-file" type="file" accept=".m3u,.m3u8"></label><select id="playlist" aria-label="اختيار قناة"><option value="">اختر قناة</option></select></div>
 <div class="lab-controls"><label>رابط بث HTTPS <input id="media-url" type="password" autocomplete="off" spellcheck="false"></label><label><input id="authorized" type="checkbox"> لدي صلاحية تشغيل المصدر وسعة متاحة</label><button id="remote-start">اختبار الرابط</button></div>
 <p id="lab-status" role="status"></p><div id="lab-tiles" class="grid lab-tiles"></div></section>
-<section class="card"><h2>WEB LAB · اختبار مشغل BLOFY الرسمي</h2><p>يفتح نافذة Chromium منفصلة على موقع بلوفي الرسمي. أدخل كودًا تجريبيًا أو Xtream أو M3U في واجهة الموقع نفسه، وفق طرق الدخول المتاحة. استخدم اشتراك اختبار مخصصًا؛ قد يرتبط الكود بالجهاز. جلسة واحدة فقط، ولا تختبر بالتزامن مع مصادر أخرى على الحساب نفسه. النافذة مستقلة عن الداشبورد ولا تُقرأ بيانات الدخول.</p><div class="lab-controls"><label><input type="checkbox" id="web-authorized"> اشتراك اختبار مصرح به، لا توجد جلسات متعارضة</label><button id="web-start">فتح مختبر الويب</button><button id="web-stop" class="danger">إغلاق المختبر</button><button id="web-check">قراءة حالة المشغل</button></div><p id="web-result" class="lab-info" role="status">لم يُفتح المختبر.</p></section><section class="card"><h2>CAPACITY LAB · اختبار تحمل اصطناعي</h2><p>اختبار محلي لـ150 مشاهدًا على قناة واحدة وعلى 16 قناة باستخدام مصادر محاكاة، دون فتح أي اتصال بمصدر حقيقي. يتطلب Node.js 22.</p><button id="synthetic-run">تشغيل اختبار 150 مشاهدًا</button><p id="synthetic-result" role="status">لم يُنفّذ الاختبار.</p></section><footer>العدادات تراكمية منذ بدء المحرك. الفروق بين الفحصين لا تعني قياس الصورة أو زمن البث من المصدر.</footer></main>
+<section class="card"><h2>WEB LAB · اختبار مشغل BLOFY الرسمي</h2><p>يفتح نافذة Chromium منفصلة على موقع بلوفي الرسمي. أدخل كودًا تجريبيًا أو Xtream أو M3U في واجهة الموقع نفسه، وفق طرق الدخول المتاحة. استخدم اشتراك اختبار مخصصًا؛ قد يرتبط الكود بالجهاز. جلسة واحدة فقط، ولا تختبر بالتزامن مع مصادر أخرى على الحساب نفسه. النافذة مستقلة عن الداشبورد ولا تُقرأ بيانات الدخول.</p><div class="lab-controls"><label><input type="checkbox" id="web-authorized"> اشتراك اختبار مصرح به، لا توجد جلسات متعارضة</label><button id="web-start">فتح مختبر الويب</button><button id="web-stop" class="danger">إغلاق المختبر</button><button id="web-check">قراءة حالة المشغل</button></div><p id="web-result" class="lab-info" role="status">لم يُفتح المختبر.</p></section><section class="card"><h2>COMPARISON LAB · مقارنة طرق التشغيل</h2>
+<p>شغّل القناة نفسها والجودة نفسها بالتتابع عبر الكود وXtream وM3U. يمكنك كذلك تسجيل اختبار القناة الواحدة بعدة مشاهدين أو القنوات المختلفة ضمن السعة المصرح بها. هذا الاختبار لا يفتح اتصالات بث بنفسه. عدادات السيرفر تشمل العملاء الآخرين، فلا تنسبها تلقائيًا إلى جلسة الاختبار.</p>
+<div class="lab-controls"><label>السيناريو <select id="scenario"><option value="code">BLOFY Code</option><option value="xtream">Xtream</option><option value="m3u">M3U</option><option value="same">قناة واحدة / عدة مشاهدين</option><option value="different">قنوات مختلفة / سعة مصرح بها</option></select></label><label>مدة القياس <select id="scenario-duration"><option value="60">60 ثانية</option><option value="120">120 ثانية</option><option value="180">180 ثانية</option></select></label><button id="scenario-run">قياس السيناريو</button><button id="scenario-clear">مسح النتائج</button><button id="scenario-export" disabled>تصدير المقارنة</button></div><p id="scenario-status" role="status"></p><div id="scenario-results"></div></section><section class="card"><h2>CAPACITY LAB · اختبار تحمل اصطناعي</h2><p>اختبار محلي لـ150 مشاهدًا على قناة واحدة وعلى 16 قناة باستخدام مصادر محاكاة، دون فتح أي اتصال بمصدر حقيقي. يتطلب Node.js 22.</p><button id="synthetic-run">تشغيل اختبار 150 مشاهدًا</button><p id="synthetic-result" role="status">لم يُنفّذ الاختبار.</p></section><footer>العدادات تراكمية منذ بدء المحرك. الفروق بين الفحصين لا تعني قياس الصورة أو زمن البث من المصدر.</footer></main>
 <script nonce="__NONCE__">
 const token="__NONCE__";const root=document.getElementById("servers"),status=document.getElementById("status"),button=document.getElementById("scan");let previous={},latest=null;
 const el=(tag,value,cls)=>{const e=document.createElement(tag);if(value!==undefined)e.textContent=value;if(cls)e.className=cls;return e;};
@@ -209,6 +211,46 @@ webStart.addEventListener("click",()=>webAction("start"));
 webStop.addEventListener("click",()=>webAction("stop"));
 webCheck.addEventListener("click",()=>webAction("status"));
 
+const scenarios={code:"BLOFY Code",xtream:"Xtream",m3u:"M3U",same:"قناة واحدة / عدة مشاهدين",different:"قنوات مختلفة"};
+const scenarioRun=document.getElementById("scenario-run"),scenarioClear=document.getElementById("scenario-clear"),scenarioExport=document.getElementById("scenario-export"),scenarioStatus=document.getElementById("scenario-status"),scenarioResults=document.getElementById("scenario-results");
+let scenarioHistory=[];
+function countDelta(before,after,key,category="metrics"){
+ if(!before?.ok||!after?.ok||!before.instance||before.instance!==after.instance||before.version!==after.version)return null;
+ const a=before[category]?.[key],b=after[category]?.[key];
+ return Number.isSafeInteger(a)&&Number.isSafeInteger(b)&&a>=0&&b>=a?b-a:null;
+}
+function comparisonRows(first,last){
+ return ["HostBrr","Linode"].map(name=>{
+  const a=first.servers[name],b=last.servers[name];
+  return {server:name,version:b?.version??null,feedsStart:a?.metrics?.activeFeeds??null,feedsEnd:b?.metrics?.activeFeeds??null,viewersStart:a?.metrics?.viewers??null,viewersEnd:b?.metrics?.viewers??null,reconnects:countDelta(a,b,"upstreamReconnects"),eof:countDelta(a,b,"fanout_upstream_ended","failureReasons"),outages:countDelta(a,b,"sourceOutages"),slow:countDelta(a,b,"slowViewerDisconnects"),scope:"host-wide relay counters"};
+ });
+}
+function showScenarios(){
+ const table=el("table"),head=el("tr");for(const name of ["السيناريو","السيرفر","مدة اللقطتين (ث)","القنوات","المشاهدون","إعادة الاتصال","EOF","الانقطاعات","بطء استقبال"])head.append(el("th",name));table.append(head);
+ for(const item of scenarioHistory)for(const r of item.rows){const tr=el("tr");for(const v of [scenarios[item.mode],r.server,item.elapsedSeconds,fmt(r.feedsStart)+" ← "+fmt(r.feedsEnd),fmt(r.viewersStart)+" ← "+fmt(r.viewersEnd),r.reconnects,r.eof,r.outages,r.slow])tr.append(el("td",fmt(v)));table.append(tr);}
+ scenarioResults.replaceChildren(table);scenarioExport.disabled=scenarioHistory.length===0;
+}
+scenarioRun.addEventListener("click",async()=>{
+ if(button.disabled||compare.disabled)return;
+ const mode=document.getElementById("scenario").value,duration=Number(document.getElementById("scenario-duration").value);
+ if(!Object.hasOwn(scenarios,mode)||![60,120,180].includes(duration))return;
+ scenarioRun.disabled=scenarioClear.disabled=button.disabled=compare.disabled=true;
+ try{
+  scenarioStatus.textContent="جمع لقطة البداية؛ أبقِ القناة والجودة وطريقة التشغيل كما هي.";
+  const first=await snapshot();const start=performance.now();
+  scenarioStatus.textContent="القياس جارٍ لمدة "+duration+" ثانية.";
+  await new Promise(resolve=>setTimeout(resolve,duration*1000));
+  const last=await snapshot();
+  const item={mode,operatorLabel:true,elapsedSeconds:Math.round((performance.now()-start)/1000),firstAt:first.collectedAt,lastAt:last.collectedAt,rows:comparisonRows(first,last)};
+  scenarioHistory.push(item);if(scenarioHistory.length>20)scenarioHistory.shift();
+  showScenarios();scenarioStatus.textContent="تم القياس. النتائج تخص المحرك بالكامل ولا تثبت جودة الصورة أو أن المسار المحدد مر عبره.";
+ }catch(e){scenarioStatus.textContent="تعذر القياس: "+e.message;}finally{scenarioRun.disabled=scenarioClear.disabled=button.disabled=compare.disabled=false;}
+});
+scenarioClear.addEventListener("click",()=>{scenarioHistory=[];showScenarios();scenarioStatus.textContent="تم مسح النتائج من ذاكرة الصفحة.";});
+scenarioExport.addEventListener("click",()=>{
+ const u=URL.createObjectURL(new Blob([JSON.stringify({scope:"operator-labelled sequential scenarios, host-wide transport only",runs:scenarioHistory},null,2)],{type:"application/json"}));
+ const a=el("a");a.href=u;a.download="blofy-comparison-"+Date.now()+".json";a.click();setTimeout(()=>URL.revokeObjectURL(u),1000);
+});
 const runButton=document.getElementById("synthetic-run"),runResult=document.getElementById("synthetic-result");
 runButton.addEventListener("click",async()=>{
  runButton.disabled=true;runResult.textContent="اختبار محلي جارٍ؛ لا توجد اتصالات بالمصدر الحقيقي.";
