@@ -55,6 +55,11 @@ test('one licensed upstream carries 40 clients of SAME channel, unrelated channe
   const s=fanout.stats();
   assert.equal(s.activeFeeds,1);
   assert.equal(s.sourceLimitRejections,1);
+  assert.deepEqual(s.sourceScopeDiagnostics,{unscopedFeeds:0,groups:[{
+    declaredQuota:1,channels:[1],viewers:40,activeFeeds:1
+  }]});
+  assert.ok(!JSON.stringify(s.sourceScopeDiagnostics).includes(SALEH));
+  assert.ok(!JSON.stringify(s.sourceScopeDiagnostics).includes(SOURCE_A));
   assert.equal(s.upstreamSessionsOpened,1);
   assert.equal(s.viewersAccepted,40);
   assert.equal(s.quotaScope,'one_media_process');
@@ -136,6 +141,9 @@ test('sixteen simulated distinct authorized feeds coexist and the seventeenth is
   assert.equal(calls,16);
   assert.equal(fanout.stats().activeFeeds,16);
   assert.equal(fanout.stats().viewers,16);
+  assert.deepEqual(fanout.stats().sourceScopeDiagnostics,{unscopedFeeds:0,groups:[{
+    declaredQuota:16,channels:Array.from({length:16},(_,i)=>i+1),viewers:16,activeFeeds:16
+  }]});
  }finally{
   await Promise.all(responses.map(x=>x.body.cancel().catch(()=>{})));
   fanout.close();srv.closeAllConnections();await new Promise(r=>srv.close(r));
