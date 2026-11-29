@@ -32,3 +32,16 @@ test('unexpected layout passes through unchanged and stops marking',()=>{
  assert.deepEqual(t.push(Buffer.concat([bad,p])),Buffer.concat([bad,p]));
  assert.deepEqual(t.push(p),p);assert.equal(t.summary().passthrough,true);
 });
+
+test('malformed adaptation fields are preserved rather than marked as valid discontinuities',()=>{
+ for(const [control,len] of [[2,7],[3,183]]){
+  const bad=packet(256,1,control);bad[4]=len;
+  const t=createTsReconnectDiscontinuity();
+  assert.deepEqual(t.push(bad),bad);
+  assert.equal(t.summary().passthrough,true);
+  assert.equal(t.summary().markedPids,0);
+ }
+ const valid=packet(256,1,2),t=createTsReconnectDiscontinuity();
+ assert.equal(t.push(valid)[5],128);
+ assert.equal(t.summary().passthrough,false);
+});
