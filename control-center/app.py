@@ -15,6 +15,7 @@ import threading
 from urllib.parse import urlsplit
 from synthetic_lab import run_synthetic
 from diagnostics import diagnose
+from browser_lab import BrowserLab
 
 HOSTS = {"HostBrr": "77.90.2.179", "Linode": "172.239.239.142"}
 REMOTE = r'''
@@ -60,7 +61,8 @@ def collect(host, key):
     except (OSError,subprocess.TimeoutExpired,ValueError):
         return {"error":"Unable to collect snapshot."}
 
-def make_handler(key, token, port):
+def make_handler(key, token, port, browser_lab=None):
+    browser_lab=browser_lab or BrowserLab()
     lock=threading.Lock()
     lab_lock=threading.Lock()
     previous={ }
@@ -80,11 +82,14 @@ def make_handler(key, token, port):
             self.wfile.write(body)
         def do_POST(self):
             if (self.headers.get("Host") != "127.0.0.1:"+str(port)
-                or self.path!="/api/synthetic-test"
+                or self.path not in ("/api/synthetic-test","/api/browser-start","/api/browser-stop")
                 or not secrets.compare_digest(self.headers.get("X-Blofy-Local",""),token)):
                 return self.respond(403,b"Forbidden","text/plain")
             if self.headers.get("Transfer-Encoding") or self.headers.get("Content-Length","0")!="0":
                 return self.respond(400,b"Unexpected body","text/plain")
+            if self.path in ("/api/browser-start","/api/browser-stop"):
+                data=browser_lab.start() if self.path.endswith("-start") else browser_lab.stop()
+                return self.respond(200,json.dumps(data).encode(),"application/json")
             if not lab_lock.acquire(blocking=False):
                 return self.respond(429,b"Busy","text/plain")
             try:
@@ -98,8 +103,10 @@ def make_handler(key, token, port):
             path=urlsplit(self.path).path
             if path=="/":
                 return self.respond(200,html.replace("__NONCE__",token).encode(),"text/html; charset=utf-8")
-            if path!="/api/snapshot" or not secrets.compare_digest(self.headers.get("X-Blofy-Local",""),token):
+            if path not in ("/api/snapshot","/api/browser-status") or not secrets.compare_digest(self.headers.get("X-Blofy-Local",""),token):
                 return self.respond(403,b"Forbidden","text/plain")
+            if path=="/api/browser-status":
+                return self.respond(200,json.dumps(browser_lab.status()).encode(),"application/json")
             if not lock.acquire(blocking=False):
                 return self.respond(429,b"Busy","text/plain")
             try:
@@ -120,10 +127,13 @@ def main():
     args=parser.parse_args()
     if not args.key.is_file(): parser.error("SSH private key path is missing")
     if not 1024<=args.port<=65535: parser.error("port must be 1024..65535")
-    server=http.server.ThreadingHTTPServer(("127.0.0.1",args.port),make_handler(args.key,secrets.token_hex(24),args.port))
+    browser_lab=BrowserLab()
+    server=http.server.ThreadingHTTPServer(("127.0.0.1",args.port),make_handler(args.key,secrets.token_hex(24),args.port,browser_lab))
     print("BLOFY Control Center: http://127.0.0.1:"+str(args.port),flush=True)
     try: server.serve_forever()
     except KeyboardInterrupt: pass
-    finally: server.server_close()
+    finally:
+        server.server_close()
+        browser_lab.close()
 
 if __name__=="__main__": main()
