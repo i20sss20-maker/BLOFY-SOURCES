@@ -36,9 +36,10 @@ login();
 </script>"""
 
 class Fixture:
-    def __init__(self,browser,reject=False):
+    def __init__(self,browser,reject=False,missing_body=False):
         self.browser=browser
         self.reject=reject
+        self.missing_body=missing_body
         self.calls=[]
     def new_context(self,**kwargs):
         ctx=self.browser.new_context(**kwargs)
@@ -46,10 +47,15 @@ class Fixture:
             url=route.request.url
             if url==ORIGIN+"/":
                 return route.fulfill(status=200,content_type="text/html",body=HTML)
+            if url==ORIGIN+"/api/session":
+                self.calls.append("session")
+                return route.fulfill(status=200,content_type="application/json",body='{"ok":true,"active":true}')
             if url in (ORIGIN+"/api/redeem",ORIGIN+"/api/direct-login",ORIGIN+"/api/logout"):
                 self.calls.append(url.rsplit("/",1)[-1])
                 code=401 if self.reject and not url.endswith("/logout") else 200
-                return route.fulfill(status=code,content_type="application/json",body='{"ok":true}' if code==200 else '{"ok":false}')
+                body='{"ok":true}' if code==200 else '{"ok":false}'
+                if self.missing_body and not url.endswith('/logout'):body=''
+                return route.fulfill(status=code,content_type="application/json",body=body)
             return route.abort()
         ctx.route("**/*",route_handler)
         return ctx
@@ -68,6 +74,10 @@ with sync_playwright() as p:
             assert row["firstPictureFromLiveNavigationMs"] is not None,row
             assert fixture.calls==["redeem" if account["mode"]=="code" else "direct-login","logout"],fixture.calls
             assert "fixture-pass" not in str(row) and "12345678" not in str(row),row
+        fixture=Fixture(browser,missing_body=True)
+        row,proceed=run_account(fixture,accounts[0],"a"*64,3)
+        assert row["loginEvidence"]=="verified_active_session" and row["logoutConfirmed"] and proceed,row
+        assert fixture.calls==["redeem","session","logout"],fixture.calls
         fixture=Fixture(browser,reject=True)
         row,proceed=run_account(fixture,accounts[0],"a"*64,3)
         assert row["result"]=="login_rejected" and row["loginHttp"]==401 and proceed,row
