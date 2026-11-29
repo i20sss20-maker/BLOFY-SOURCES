@@ -19,7 +19,7 @@ from browser_lab import BrowserLab
 
 HOSTS = {"HostBrr": "77.90.2.179", "Linode": "172.239.239.142"}
 REMOTE = r'''
-import json, os, subprocess, urllib.request, shutil
+import json, os, subprocess, urllib.request, shutil, hashlib, socket, glob, re
 def run(*args):
     return subprocess.check_output(args,text=True,timeout=5).strip()
 unit="blofy-relay-migration"
@@ -72,7 +72,46 @@ out["relayFlags"]={k:env.get(k)=="1" for k in flag_names}
 out["handoff"]={k:d.get(k) for k in ("pendingIngressHolds","unconfirmedIngressReleases","activeTickets")}
 out["handoff"]["pendingSourceHandoffs"]=f.get("pendingSourceHandoffs")
 out["handoff"]["runtimeLease"]={k:(d.get("runtimeLease") or {}).get(k) for k in ("enabled","configured","permitted","revoked")}
-# No replication queries, promotion, routing changes or service restarts here.
+# Known migration-candidate database pair only. Never infer production DB ownership.
+db={"scope":"migration_candidate_pair","status":"unavailable"}
+host=socket.gethostname().split(".")[0]
+if host in ("blofy-engine-02","blofy-engine-01"):
+    primary=host=="blofy-engine-02"
+    container="blofy56-db-candidate" if primary else "blofy56-candidate-replica"
+    port="15432" if primary else "15434"
+    query=("SELECT json_build_object('inRecovery',pg_is_in_recovery(),'replication',"
+           "(SELECT COALESCE(json_agg(json_build_object('state',state,'syncState',sync_state,"
+           "'lagBytes',CASE WHEN replay_lsn IS NOT NULL AND NOT pg_is_in_recovery() THEN pg_wal_lsn_diff(pg_current_wal_lsn(),replay_lsn) END)),'[]'::json) FROM pg_stat_replication));"
+           if primary else
+           "SELECT json_build_object('inRecovery',pg_is_in_recovery(),'receiver',"
+           "(SELECT json_build_object('status',status,'senderPort',sender_port) FROM pg_stat_wal_receiver LIMIT 1),"
+           "'pendingBytes',pg_wal_lsn_diff(pg_last_wal_receive_lsn(),pg_last_wal_replay_lsn()));")
+    try:
+        raw=subprocess.check_output(["docker","exec","-u","postgres","-e","PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=3000",container,"psql","-X","-w","-h","/run/postgresql","-p",port,"-U","postgres","-d","postgres","-At","-c",query],text=True,stderr=subprocess.DEVNULL,timeout=7)
+        if len(raw)<8192:
+            observed=json.loads(raw)
+            if isinstance(observed,dict) and type(observed.get("inRecovery")) is bool:
+                db.update(observed)
+                db["status"]="observed"
+    except (OSError,ValueError,subprocess.SubprocessError):pass
+out["database"]=db
+# Compare exact local runtime bundle bytes, not merely the version label.
+release={"bundleFingerprint":None,"fileCount":None}
+try:
+    cwd=os.readlink("/proc/"+p+"/cwd")
+    if re.fullmatch(r"/opt/blofy/railway-relay-[a-f0-9]{7,40}",cwd):
+        files=sorted(glob.glob(cwd+"/*.mjs")+glob.glob(cwd+"/*.js")+glob.glob(cwd+"/package*.json"))
+        if 0<len(files)<=64 and all(os.path.isfile(x) and not os.path.islink(x) and os.path.getsize(x)<=2097152 for x in files):
+            digest=hashlib.sha256()
+            for path in files:
+                name=os.path.basename(path).encode()
+                with open(path,"rb") as handle:data=handle.read(2097153)
+                if len(data)>2097152:raise ValueError("oversize")
+                digest.update(len(name).to_bytes(4,"big")+name+hashlib.sha256(data).digest())
+            release={"bundleFingerprint":digest.hexdigest(),"fileCount":len(files)}
+except (OSError,ValueError):pass
+out["release"]=release
+# No database promotion, routing changes or service restarts here.
 # OS-wide TCP counters are cumulative, not a per-channel diagnosis.
 out["tcp"]={}
 try:
@@ -86,7 +125,7 @@ print(json.dumps(out,allow_nan=False))
 
 def collect(host, key):
     try:
-        proc = subprocess.run(["ssh","-T","-o","BatchMode=yes","-o","StrictHostKeyChecking=yes","-o","ConnectTimeout=6","-o","IdentitiesOnly=yes","-i",str(key),"root@"+host,"python3 -"],input=REMOTE,text=True,capture_output=True,timeout=40)
+        proc = subprocess.run(["ssh","-T","-o","BatchMode=yes","-o","StrictHostKeyChecking=yes","-o","ConnectTimeout=6","-o","IdentitiesOnly=yes","-i",str(key),"root@"+host,"python3 -"],input=REMOTE,text=True,capture_output=True,timeout=50)
         if proc.returncode != 0:
             return {"error":"SSH/collector failed; verify key agent, known host and service."}
         if len(proc.stdout)>512000:
