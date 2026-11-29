@@ -45,10 +45,11 @@ export async function assertPublicMediaUrl(input,{lookup=dns.lookup,dnsTimeoutMs
   if(!['http:','https:'].includes(url.protocol)||url.username||url.password||
       url.hash||!url.hostname||url.port&&(+url.port<1||+url.port>65535))
     throw new Error('relay_bad_origin');
-  const hostname=url.hostname.replace(/^\[|\]$/g,'').toLowerCase().replace(/\.$/,'');
-  if(hostname==='localhost'||hostname.endsWith('.localhost')||
-      hostname.endsWith('.local')||hostname.endsWith('.internal')||
-      hostname.endsWith('.railway.internal'))
+  const hostname=url.hostname.replace(/^\[|\]$/g,'').toLowerCase();
+  const policyHost=hostname.replace(/\.$/,'');
+  if(policyHost==='localhost'||policyHost.endsWith('.localhost')||
+      policyHost.endsWith('.local')||policyHost.endsWith('.internal')||
+      policyHost.endsWith('.railway.internal'))
     throw new Error('relay_private_origin');
   if(net.isIP(hostname)){
     if(blockedIP(hostname))throw new Error('relay_private_origin');
