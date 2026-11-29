@@ -67,3 +67,22 @@ test('unconfirmed old reader release prevents a second upstream request',async()
   await assert.rejects(collect({reader,first:Buffer.from('abc'),plan,signal,
     openResume:async()=>{assert.fail('must not reconnect')}}),/relay_vod_release_unconfirmed/);
 });
+
+test('abort during old reader cancellation prevents continuation request',async()=>{
+  const ctrl=new AbortController(),plan=vodResumePlan(response(0,5,6));
+  const reader={read:async()=>({done:true}),cancel:async()=>{ctrl.abort(new Error('viewer_stopped'))},releaseLock(){}};
+  await assert.rejects(collect({reader,first:Buffer.from('abc'),plan,signal:ctrl.signal,
+    openResume:async()=>{assert.fail('must not reopen after viewer stopped')}}),/viewer_stopped/);
+});
+test('abort while continuation opens cancels its response body',async()=>{
+  const ctrl=new AbortController(),plan=vodResumePlan(response(0,5,6));
+  let cancelled=false,calls=0;
+  const body=new ReadableStream({cancel(){cancelled=true}});
+  await assert.rejects(collect({reader:fakeReader(async()=>({done:true})),
+    first:Buffer.from('abc'),plan,signal:ctrl.signal,openResume:async()=>{
+      calls++;ctrl.abort(new Error('viewer_stopped'));
+      return new Response(body,{status:206,headers:{
+        'content-range':'bytes 3-5/6','content-length':'3',etag:'"v1"'}});
+    }}),/viewer_stopped/);
+  assert.equal(calls,1);assert.equal(cancelled,true);
+});
