@@ -59,7 +59,7 @@ async function readAdminJson(req){
 }
 export function createOperatorDashboard({adminToken='',operatorProxyToken='',engineOrigin,fetchImpl=fetch,
   getSmokeState=()=>({}),runSmoke=async()=>({status:503,body:{ok:false,code:'not_ready'}}),
-  controlUsername='',controlPassword='',unifiedSecret='',edgeObservabilityKey='',
+  controlUsername='',controlPassword='',unifiedSecret='',unifiedOrigin,edgeObservabilityKey='',
   playbackGroqApiKey='',getReplicaSynthetic=()=>null,
   liveSupervisor=null,vodBroker=null,
   sharedRelayStats=()=>null,autoHealth=()=>({ok:false,code:'not_configured'}),
@@ -69,7 +69,7 @@ export function createOperatorDashboard({adminToken='',operatorProxyToken='',eng
   mediaHourBuffer=()=>({ok:false,code:'not_configured'}),
   sharedReadiness=null}={}){
   const control=createMediaControlClient({fetchImpl,username:controlUsername,password:controlPassword});
-  const portal=createUnifiedPortalClient({fetchImpl,secret:unifiedSecret});
+  const portal=createUnifiedPortalClient({fetchImpl,secret:unifiedSecret,origin:unifiedOrigin});
   const edgeClient=createEdgeMetricsClient({fetchImpl,key:edgeObservabilityKey});
   const crossService=createStreamCrossServiceDiagnosis({portal,
     relayStats:sharedRelayStats,
