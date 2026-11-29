@@ -38,14 +38,14 @@ export async function assertPublicMediaUrl(input,{lookup=dns.lookup,dnsTimeoutMs
   if(!Number.isInteger(dnsTimeoutMs)||dnsTimeoutMs<20||dnsTimeoutMs>10000)
     throw new Error('relay_dns_timeout_invalid');
   const raw=String(input||'');
-  if(!raw||raw.length>2400||/[\r\n\\]/.test(raw))
+  if(!raw||raw.length>2400||raw!==raw.trim()||/[\x00-\x20\x7f\\]/.test(raw))
     throw new Error('relay_bad_origin');
   let url;
   try{url=new URL(raw)}catch{throw new Error('relay_bad_origin')}
   if(!['http:','https:'].includes(url.protocol)||url.username||url.password||
       url.hash||!url.hostname||url.port&&(+url.port<1||+url.port>65535))
     throw new Error('relay_bad_origin');
-  const hostname=url.hostname.replace(/^\[|\]$/g,'').toLowerCase();
+  const hostname=url.hostname.replace(/^\[|\]$/g,'').toLowerCase().replace(/\.$/,'');
   if(hostname==='localhost'||hostname.endsWith('.localhost')||
       hostname.endsWith('.local')||hostname.endsWith('.internal')||
       hostname.endsWith('.railway.internal'))
