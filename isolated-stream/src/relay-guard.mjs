@@ -38,7 +38,7 @@ export async function assertPublicMediaUrl(input,{lookup=dns.lookup,dnsTimeoutMs
   if(!Number.isInteger(dnsTimeoutMs)||dnsTimeoutMs<20||dnsTimeoutMs>10000)
     throw new Error('relay_dns_timeout_invalid');
   const raw=String(input||'');
-  if(!raw||raw.length>2400||/[\r\n\\]/.test(raw))
+  if(!raw||raw.length>2400||raw!==raw.trim()||/[\x00-\x20\x7f\\]/.test(raw))
     throw new Error('relay_bad_origin');
   let url;
   try{url=new URL(raw)}catch{throw new Error('relay_bad_origin')}
@@ -46,9 +46,10 @@ export async function assertPublicMediaUrl(input,{lookup=dns.lookup,dnsTimeoutMs
       url.hash||!url.hostname||url.port&&(+url.port<1||+url.port>65535))
     throw new Error('relay_bad_origin');
   const hostname=url.hostname.replace(/^\[|\]$/g,'').toLowerCase();
-  if(hostname==='localhost'||hostname.endsWith('.localhost')||
-      hostname.endsWith('.local')||hostname.endsWith('.internal')||
-      hostname.endsWith('.railway.internal'))
+  const policyHost=hostname.replace(/\.$/,'');
+  if(policyHost==='localhost'||policyHost.endsWith('.localhost')||
+      policyHost.endsWith('.local')||policyHost.endsWith('.internal')||
+      policyHost.endsWith('.railway.internal'))
     throw new Error('relay_private_origin');
   if(net.isIP(hostname)){
     if(blockedIP(hostname))throw new Error('relay_private_origin');
