@@ -1,0 +1,31 @@
+name: Control Center QA
+on:
+  push:
+    branches: [qa/blofy-control-center-20261130]
+  pull_request:
+    paths: ['control-center/**', '.github/workflows/control-center-qa.yml']
+permissions:
+  contents: read
+jobs:
+  local-smoke:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: python -m unittest discover -s control-center -p 'test_*.py'
+      - run: python -m py_compile control-center/app.py
+      - run: |
+          python -c 'import re,pathlib; s=pathlib.Path("control-center/index.html").read_text(); pathlib.Path("/tmp/control-center.js").write_text(re.search(r"<script[^>]*>(.*?)</script>",s,re.S).group(1))'
+          node --check /tmp/control-center.js
+      - run: python -c 'import sys,json; sys.path.insert(0,"control-center"); from synthetic_lab import run_synthetic; r=run_synthetic(); print(json.dumps(r)); assert r["status"]=="pass"'
+      - run: python -m pip install playwright==1.56.0
+      - run: python -m playwright install --with-deps chromium
+      - run: python control-center/browser_smoke.py
+      - run: python control-center/dashboard_smoke.py
+      - run: python control-center/batch_smoke.py
+      - run: python control-center/parallel_smoke.py

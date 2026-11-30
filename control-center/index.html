@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BLOFY Control Center</title>
+<style nonce="__NONCE__">
+:root{color-scheme:dark;--bg:#0e0c15;--card:#1a1625;--accent:#a68aff;--muted:#b2a9c3;--line:#342c47}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:#f5f1ff;font:15px system-ui,sans-serif}header,main{max-width:1250px;margin:auto;padding:24px}header{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--line);gap:12px;flex-wrap:wrap}h1{font-size:24px;margin:0;color:var(--accent)}h2{font-size:20px}p{color:var(--muted);line-height:1.8}button{font:inherit;background:#7953d8;border:0;color:white;padding:12px 20px;border-radius:10px;cursor:pointer}button:disabled{opacity:.5}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,450px),1fr));gap:18px}.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:22px;overflow:auto}.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}.stat{background:#211a31;border-radius:10px;padding:10px}.stat small{display:block;color:var(--muted)}.stat strong{font-size:22px;display:block;margin-top:6px;direction:ltr;text-align:right}table{width:100%;border-collapse:collapse;font-size:13px}td,th{padding:9px;border-bottom:1px solid var(--line);text-align:right}th{color:var(--muted)}.good{color:#7ce4b2}.warn{color:#ffbd82}code{direction:ltr;unicode-bidi:isolate}footer{color:var(--muted);padding:16px 0}#status{min-height:26px} 
+video{width:100%;aspect-ratio:16/9;background:#08070b;border-radius:10px}input,select{font:inherit;background:#211a31;color:white;border:1px solid var(--line);border-radius:8px;padding:9px;max-width:100%}.lab-controls{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:12px 0}.lab-controls label{display:block}.lab-tiles{margin-top:14px}.lab-tiles .card{padding:12px}.lab-info{font-size:13px;line-height:1.7;white-space:pre-wrap}.danger{background:#943e52}
+</style></head><body>
+<header><div><h1>BLOFY CONTROL CENTER</h1><p>مركز العمليات · تشخيص مباشر عند الطلب</p></div><div class="lab-controls"><button id="scan">فحص السيرفرين الآن</button><button id="compare">اختبار 60 ثانية</button><button id="export" disabled>تصدير تقرير JSON</button></div></header>
+<main><p id="status" role="status">لم يبدأ الفحص. لا توجد مراقبة دورية أو تغييرات على الإنتاج.</p><div class="grid" id="servers"></div>
+<section class="card"><h2>STREAM LAB · مختبر البث</h2><p>حتى 4 ملفات فيديو محلية لاختبار المشغّل، أو جلسة واحدة لرابط HTTPS مصرح به. لا تُرسل الروابط إلى الخادم ولا تُحفظ. أوقف تشغيل المصدر في الأجهزة الأخرى قبل تجربة الرابط. دعم HLS يعتمد على المتصفح؛ الأكواد وXtream والتحميل الآلي لقوائم المصدر غير مفعّلة بعد.</p>
+<div class="lab-controls"><label>ملفات محلية <input id="media-files" type="file" accept="video/*" multiple></label><button id="local-start">تشغيل الملفات</button><button id="stop-all" class="danger">إيقاف الكل</button></div>
+<div class="lab-controls"><label>ملف M3U محلي <input id="playlist-file" type="file" accept=".m3u,.m3u8"></label><select id="playlist" aria-label="اختيار قناة"><option value="">اختر قناة</option></select></div>
+<div class="lab-controls"><label>رابط بث HTTPS <input id="media-url" type="password" autocomplete="off" spellcheck="false"></label><label><input id="authorized" type="checkbox"> لدي صلاحية تشغيل المصدر وسعة متاحة</label><button id="remote-start">اختبار الرابط</button></div>
+<p id="lab-status" role="status"></p><div id="lab-tiles" class="grid lab-tiles"></div></section>
+<section class="card"><h2>WEB LAB · اختبار مشغل BLOFY الرسمي</h2><p>يفتح نافذة Chromium منفصلة على موقع بلوفي الرسمي. أدخل كودًا تجريبيًا أو Xtream أو M3U في واجهة الموقع نفسه، وفق طرق الدخول المتاحة. استخدم اشتراك اختبار مخصصًا؛ قد يرتبط الكود بالجهاز. جلسة واحدة فقط، ولا تختبر بالتزامن مع مصادر أخرى على الحساب نفسه. النافذة مستقلة عن الداشبورد ولا تُقرأ بيانات الدخول.</p><div class="lab-controls"><label><input type="checkbox" id="web-authorized"> اشتراك اختبار مصرح به، لا توجد جلسات متعارضة</label><button id="web-start">فتح مختبر الويب</button><button id="web-stop" class="danger">إغلاق المختبر</button><button id="web-check">قراءة حالة المشغل</button></div><p id="web-result" class="lab-info" role="status">لم يُفتح المختبر.</p></section><section class="card"><h2>COMPARISON LAB · مقارنة طرق التشغيل</h2>
+<p>شغّل القناة نفسها والجودة نفسها بالتتابع عبر الكود وXtream وM3U. يمكنك كذلك تسجيل اختبار القناة الواحدة بعدة مشاهدين أو القنوات المختلفة ضمن السعة المصرح بها. هذا الاختبار لا يفتح اتصالات بث بنفسه. عدادات السيرفر تشمل العملاء الآخرين، فلا تنسبها تلقائيًا إلى جلسة الاختبار.</p>
+<div class="lab-controls"><label>السيناريو <select id="scenario"><option value="code">BLOFY Code</option><option value="xtream">Xtream</option><option value="m3u">M3U</option><option value="same">قناة واحدة / عدة مشاهدين</option><option value="different">قنوات مختلفة / سعة مصرح بها</option></select></label><label>مدة القياس <select id="scenario-duration"><option value="60">60 ثانية</option><option value="120">120 ثانية</option><option value="180">180 ثانية</option></select></label><button id="scenario-run">قياس السيناريو</button><button id="scenario-clear">مسح النتائج</button><button id="scenario-export" disabled>تصدير المقارنة</button></div><p id="scenario-status" role="status"></p><div id="scenario-results"></div></section><section class="card"><h2>CAPACITY LAB · اختبار تحمل اصطناعي</h2><p>اختبار محلي لـ150 مشاهدًا على قناة واحدة وعلى 16 قناة باستخدام مصادر محاكاة، دون فتح أي اتصال بمصدر حقيقي. يتطلب Node.js 22.</p><button id="synthetic-run">تشغيل اختبار 150 مشاهدًا</button><p id="synthetic-result" role="status">لم يُنفّذ الاختبار.</p></section><footer>العدادات تراكمية منذ بدء المحرك. الفروق بين الفحصين لا تعني قياس الصورة أو زمن البث من المصدر.</footer></main>
+<script nonce="__NONCE__">
+const token="__NONCE__";const root=document.getElementById("servers"),status=document.getElementById("status"),button=document.getElementById("scan");let previous={},latest=null;
+const el=(tag,value,cls)=>{const e=document.createElement(tag);if(value!==undefined)e.textContent=value;if(cls)e.className=cls;return e;};
+const fmt=v=>v===null||v===undefined?"—":String(v);
+const metrics=[["القنوات","activeFeeds"],["المشاهدون","viewers"],["إعادة الاتصال","upstreamReconnects"],["انقطاع المنبع","sourceOutages"],["فصل المشاهدين","slowViewerDisconnects"],["رفض حصة المصدر","sourceLimitRejections"]];
+const messages={
+ collector_unavailable:"تعذر الاتصال بالمجمع؛ لا يمكن الحكم على السيرفر.",
+ health_not_ok:"فحص الصحة لم ينجح.",
+ need_same_process_baseline:"نحتاج لقطة أخرى من نفس عملية المحرك.",
+ upstream_response_ended:"انتهت استجابة تدفق المنبع. افحص سبب EOF قبل تعديل المشغل.",
+ check_source_quota_and_path:"توجد عدة قنوات نشطة؛ راجع السعة المصرح بها ومسار المنبع. لا يثبت ذلك تجاوز الحصة.",
+ downstream_backpressure:"رُصد فصل مشاهدين بسبب بطء الاستقبال.",
+ declared_source_limit_reached:"رُصد رفض وفق حصة المصدر المعلنة.",
+ local_capacity_rejection:"رُصد رفض سعة محلي.",
+ source_release_unconfirmed:"رُصد تأخر أو عدم تأكيد تحرير المصدر.",
+ source_outage_recorded:"سجل المحرك انقطاعًا للمصدر.",
+ reconnect_other_or_unknown:"رُصدت إعادة اتصال؛ راجع أسباب النقل الأخرى.",
+ pcr_boundary_backwards_not_video_proof:"رُصد رجوع PCR عبر حدود الجلسات؛ ليس إثباتًا لتكرار الصورة.",
+ no_new_listed_faults:"لم تظهر أخطاء جديدة ضمن المؤشرات المقاسة فقط.",
+ incomplete_metrics:"بعض المؤشرات غير متاحة؛ لا يمكن تأكيد الاستقرار."
+};
+function render(name,d){
+ const card=el("section",undefined,"card");card.append(el("h2",name));
+ if(d.error){card.append(el("p",d.error,"warn"));return card;}
+ card.append(el("p",(d.ok?"متصل":"غير سليم")+" · "+fmt(d.version),d.ok?"good":"warn"));
+ const grid=el("div",undefined,"stats"),old=previous[name];
+ for(const [label,key] of metrics){const box=el("div",undefined,"stat"),v=d.metrics[key];box.append(el("small",label),el("strong",fmt(v)));if(old&&old.instance===d.instance&&old.version===d.version&&Number.isFinite(v)&&Number.isFinite(old.metrics?.[key])&&v>=old.metrics[key]&& !["activeFeeds","viewers"].includes(key))box.append(el("small","الفرق: +"+(v-old.metrics[key])));grid.append(box);}
+ card.append(grid);const available=d.memoryKiB?.MemAvailable,total=d.memoryKiB?.MemTotal;
+ card.append(el("p","CPU: "+fmt(d.cpuCount)+" · Load: "+(d.load||[]).map(x=>x.toFixed(2)).join(" / ")+" · RAM متاحة: "+(total?Math.round(available/total*100)+"%":"—")+" · سجل تحرير معلق: "+fmt(d.pendingCleanup)));
+ card.append(el("p","بدء البيانات p95: "+fmt(d.latency?.admissionToFirstBytes?.p95Ms)+" ms · الاستعادة p95: "+fmt(d.latency?.lastBytesToRecoveredBytes?.p95Ms)+" ms"));
+ const tbl=el("table"),head=el("tr");for(const v of ["القناة","المشاهدون","إعادة الاتصال","PCR للخلف","سبب آخر خلل"])head.append(el("th",v));tbl.append(head);
+ for(const c of d.channels||[]){const row=el("tr");for(const v of [c.channel,c.viewers,c.reconnects,c.clock?.backwardAcross,c.lastFailureReason])row.append(el("td",fmt(v)));tbl.append(row);}
+ card.append(tbl);
+ card.append(el("h3","AUDIO CENTER · فحص نقل الصوت"));
+ for(const c of d.channels||[]){const a=c.audio||{};card.append(el("p","قناة "+c.channel+" · "+(a.audioCodecs||[]).join("/")+" · حزم صوت: "+fmt(a.audioPayloadPackets)+" · فجوات: "+fmt(a.audioContinuityGaps)+" · أخطاء نقل: "+fmt(a.audioTransportErrorPackets)));}
+ card.append(el("p","وجود مسار الصوت وحزمه لا يثبت سماع صوت سليم."));
+ card.append(el("h3","SOURCE CENTER · مجموعات المنبع"));
+ if(!d.sourceScope)card.append(el("p","بيانات مجموعات المصدر غير متاحة في المحرك الحالي."));
+ else{for(const [i,g] of (d.sourceScope.groups||[]).entries())card.append(el("p","مجموعة "+(i+1)+" · قنوات "+fmt(g.activeFeeds)+" · مشاهدون "+fmt(g.viewers)+" · حصة معلنة "+fmt(g.declaredQuota)));card.append(el("p","قنوات دون مجموعة: "+fmt(d.sourceScope.unscopedFeeds)+" · الحصة المعلنة ليست إثباتًا لسعة المنبع."));}
+ const sec=d.security||{};
+ const labelBool=v=>v===true?"مفعّل":v===false?"غير مفعّل":"غير متاح";
+ card.append(el("h3","SECURITY CENTER · فحص الحماية"));
+ card.append(el("p","UFW: "+labelBool(sec.ufwActive)+" · Fail2ban: "+labelBool(sec.fail2banActive)));
+ card.append(el("p","SSH Password: "+fmt(sec.sshPasswordAuthentication)+" · Root Login: "+fmt(sec.sshRootLogin)+" · Public Key: "+fmt(sec.sshPubkeyAuthentication)));
+ card.append(el("p","خدمات systemd الفاشلة: "+fmt(sec.failedUnits)+" · المساحة الحرة: "+(Number.isFinite(d.diskFreeBytes)?(d.diskFreeBytes/1073741824).toFixed(1)+" GiB":"—")));
+ card.append(el("p","هذه لقطة إعدادات، وليست تدقيقًا شاملاً لقواعد الحماية أو DDoS."));
+ if(sec.ufwActive===false||sec.sshPasswordAuthentication==="yes"||sec.sshRootLogin==="yes"||sec.fail2banActive===false)card.append(el("p","تنبيه: راجع إعدادات الحماية قبل إجراء أي تغيير.","warn"));
+ card.append(el("h3","FAILOVER CENTER · فحص الجاهزية"));
+ const flags=d.relayFlags||{},handoff=d.handoff||{};
+ for(const [label,k] of [["ملكية المحرك","ENGINE_OWNERSHIP"],["منع الدخول أثناء النقل","INGRESS_FENCE"],["حجوزات الدخول","INGRESS_HOLDS"],["تصريح التشغيل الدوري","RUNTIME_LEASE"],["إشارات انقطاع TS","TS_DISCONTINUITY"],["استعادة VOD","VOD_SAFE_RESUME"]])card.append(el("p",label+": "+labelBool(flags["BLOFY_RELAY_"+k])));
+ card.append(el("p","حجوزات الدخول المعلقة: "+fmt(handoff.pendingIngressHolds)+" · تحرير غير مؤكد: "+fmt(handoff.unconfirmedIngressReleases)+" · عمليات نقل المصدر المعلقة: "+fmt(handoff.pendingSourceHandoffs)));
+ card.append(el("p","تصريح التشغيل الحالي: "+labelBool(handoff.runtimeLease?.permitted)+" · البطاقات النشطة: "+fmt(handoff.activeTickets)));
+ card.append(el("p","لا يثبت هذا الفحص ملكية المصدر أو مزامنة قاعدة البيانات. التحويل الفعلي وإعادة التشغيل غير متاحين هنا.","warn"));
+ card.append(el("h3","DATABASE CENTER · قاعدة النقل المرشحة"));
+ const db=d.database||{};
+ card.append(el("p",db.status==="observed"?"وضع الاستعادة: "+labelBool(db.inRecovery):"تعذر قراءة حالة قاعدة البيانات."));
+ for(const r of db.replication||[])card.append(el("p","Replication: "+fmt(r.state)+" · "+fmt(r.syncState)+" · فرق WAL: "+fmt(r.lagBytes)+" bytes"));
+ if(db.receiver)card.append(el("p","Receiver: "+fmt(db.receiver.status)+" · WAL غير المطبق: "+fmt(db.pendingBytes)+" bytes"));
+ card.append(el("p","هذه قاعدة النقل المرشحة فقط. لا تثبت ارتباط اشتراكات الإنتاج بها أو سلامة الترقية تلقائيًا.","warn"));
+ card.append(el("h3","UPDATE CENTER · بصمة المحرك"));
+ card.append(el("p","الملفات: "+fmt(d.release?.fileCount)+" · SHA256: "+(d.release?.bundleFingerprint||"غير متاح")));
+ card.append(el("p","المقارنة للملفات الموجودة على القرص، وليس إثباتًا لنسخة كل وحدة محملة في الذاكرة. التحديث الفعلي غير متاح."));
+ card.append(el("h3","NETWORK CENTER · عدادات TCP"));
+ const tcp=d.tcp||{};
+ card.append(el("p","RetransSegs: "+fmt(tcp.RetransSegs)+" · EstabResets: "+fmt(tcp.EstabResets)+" · CurrEstab: "+fmt(tcp.CurrEstab)));
+ if(old&&old.instance===d.instance&&Number.isFinite(old.tcp?.RetransSegs)&&Number.isFinite(tcp.RetransSegs)&&tcp.RetransSegs>=old.tcp.RetransSegs)card.append(el("p","إعادة إرسال TCP منذ الفحص السابق: "+(tcp.RetransSegs-old.tcp.RetransSegs)));
+ card.append(el("p","عدادات الشبكة تشمل السيرفر كله وليست خاصة بقناة بعينها."));
+ if(d.diagnosis){card.append(el("h3","BLOFY DOCTOR · تشخيص قواعدي"));for(const k of d.diagnosis.findings||[])card.append(el("p",messages[k]||k,d.diagnosis.state==="warning"?"warn":""));}
+ const reasons=Object.entries(d.failureReasons||{}).filter(([,n])=>n>0);for(const [k,v] of reasons)card.append(el("p",k+": "+v,"warn"));
+ return card;
+}
+const compare=document.getElementById("compare"),exportButton=document.getElementById("export");
+async function snapshot(){
+ const r=await fetch("/api/snapshot",{headers:{"X-Blofy-Local":token},cache:"no-store"});
+ if(!r.ok)throw Error("HTTP "+r.status);
+ const data=await r.json();
+ const views=Object.entries(data).map(([name,d])=>render(name,d));
+ const a=data.HostBrr?.release?.bundleFingerprint,b=data.Linode?.release?.bundleFingerprint;
+ const comparison=el("section",undefined,"card");comparison.append(el("h2","مقارنة المحركات"));
+ comparison.append(el("p",a&&b?(a===b?"بصمة ملفات المحركين متطابقة":"بصمة ملفات المحركين مختلفة"):"المقارنة غير متاحة",a&&b?(a===b?"good":"warn"):""));
+ root.replaceChildren(comparison,...views);
+ previous=data;latest={collectedAt:new Date().toISOString(),scope:"transport snapshot; no decoded-video proof",servers:data};exportButton.disabled=false;
+ return latest;
+}
+async function scan(compareMode){
+ button.disabled=compare.disabled=true;
+ try{
+  status.textContent="جارٍ جلب اللقطة من السيرفرين…";
+  const first=await snapshot();
+  if(compareMode){
+   status.textContent="اختبار قراءة فقط لمدة 60 ثانية. أبقِ القنوات الحالية كما هي.";
+   await new Promise(resolve=>setTimeout(resolve,60000));
+   const last=await snapshot();
+   latest={scope:"two snapshots; transport counters only",first,last};
+  }
+  status.textContent="آخر فحص: "+new Date().toLocaleString("ar-SA");
+ }catch(e){status.textContent="تعذر الفحص: "+e.message;}finally{button.disabled=compare.disabled=false;}
+}
+button.addEventListener("click",()=>scan(false));
+compare.addEventListener("click",()=>scan(true));
+exportButton.addEventListener("click",()=>{
+ if(!latest)return;
+ const u=URL.createObjectURL(new Blob([JSON.stringify(latest,null,2)],{type:"application/json"}));
+ const a=el("a");a.href=u;a.download="blofy-diagnostics-"+Date.now()+".json";a.click();setTimeout(()=>URL.revokeObjectURL(u),1000);
+});
+
+const tiles=document.getElementById("lab-tiles"),labStatus=document.getElementById("lab-status"),urlInput=document.getElementById("media-url"),playlist=document.getElementById("playlist"),authorized=document.getElementById("authorized");
+let sessions=[],entries=[],playlistGeneration=0;
+const MAX_RUN_MS=5*60*1000;
+function stopAll(){
+ for(const s of sessions.splice(0)){clearInterval(s.timer);s.video.pause();s.video.removeAttribute("src");s.video.load();if(s.local)URL.revokeObjectURL(s.url);}
+ tiles.replaceChildren();
+}
+function safeMediaUrl(raw){
+ if(typeof raw!=="string"||raw.length>4096)return null;
+ try{const u=new URL(raw.trim());if(u.protocol!=="https:"||u.username||u.password||u.hash)return null;return u.href;}catch{return null;}
+}
+function parseM3U(text){
+ const list=[];let name="";
+ if(/^#EXT-X-/m.test(text))return list;
+ for(const raw of text.split(/\r?\n/)){
+  const line=raw.trim();if(!line)continue;
+  if(line.startsWith("#EXTINF:")){const p=line.indexOf(",");name=p<0?"":line.slice(p+1).trim().slice(0,160);continue;}
+  if(line.startsWith("#"))continue;
+  const url=safeMediaUrl(line);if(url&&list.length<500)list.push({name:name||"قناة "+(list.length+1),url});
+  name="";
+ }
+ return list;
+}
+document.getElementById("playlist-file").addEventListener("change",async e=>{
+ const generation=++playlistGeneration;const file=e.target.files[0];entries=[];playlist.replaceChildren(new Option("اختر قناة",""));urlInput.value="";
+ if(!file||file.size>1024*1024){labStatus.textContent="اختر قائمة محلية لا تتجاوز 1 MB.";return;}
+ try{const data=await file.text();if(generation!==playlistGeneration)return;entries=parseM3U(data);entries.forEach((item,i)=>playlist.add(new Option(item.name,String(i))));labStatus.textContent="عدد روابط HTTPS المقبولة: "+entries.length+" · اختر قناة واحدة.";}catch{labStatus.textContent="تعذر قراءة الملف.";}
+});
+playlist.addEventListener("change",()=>{urlInput.value=playlist.value===""?"":entries[Number(playlist.value)]?.url||"";});
+function startTile(url,label,local){
+ const box=el("div",undefined,"card"),video=el("video"),info=el("p",undefined,"lab-info");
+ video.controls=true;video.muted=true;video.playsInline=true;video.preload="none";
+ box.append(el("h3",label),video,info);tiles.append(box);
+ let started=null,waiting=null,stallCount=0,stallMs=0,lastTime=null,noProgressMs=0,lastTick=performance.now(),ended=false,firstPlayMs=null,seeks=0;
+ const begin=performance.now();
+ const s={video,url,local,timer:null};
+ function endWait(now){if(waiting!==null){stallMs+=now-waiting;waiting=null;}}
+ function report(){
+  const now=performance.now(),dt=Math.min(2000,now-lastTick);lastTick=now;
+  const active=!video.paused&&!video.ended&&!video.seeking;
+  if(active&&started!==null&&lastTime!==null&&video.currentTime<=lastTime+0.005)noProgressMs+=dt;
+  lastTime=video.currentTime;
+  const quality=video.getVideoPlaybackQuality?.();
+  info.textContent="الحالة: "+(video.error?"خطأ تشغيل "+video.error.code:ended?"انتهى الاختبار":video.paused?"متوقف":waiting!==null?"انتظار بيانات":"تشغيل")+
+    "\nأول تشغيل: "+(firstPlayMs===null?"—":Math.round(firstPlayMs)+" ms")+
+    " · انتظار: "+stallCount+" / "+Math.round(stallMs+(waiting===null?0:now-waiting))+" ms"+
+    "\nزمن عدم تقدم المشغّل (تقريبي): "+Math.round(noProgressMs)+" ms · انتقالات: "+seeks+
+    "\nالإطارات المفقودة: "+fmt(quality?.droppedVideoFrames)+" / "+fmt(quality?.totalVideoFrames)+
+    " · دقة الفيديو: "+video.videoWidth+"×"+video.videoHeight;
+  if(now-begin>=MAX_RUN_MS&&!ended){ended=true;endWait(now);video.pause();video.removeAttribute("src");video.load();clearInterval(s.timer);report();}
+ }
+ video.addEventListener("playing",()=>{const now=performance.now();if(started===null){started=now;firstPlayMs=now-begin;}endWait(now);});
+ video.addEventListener("waiting",()=>{if(!ended&&started!==null&&!video.paused&&!video.seeking&&waiting===null){waiting=performance.now();stallCount++;}});
+ video.addEventListener("pause",()=>endWait(performance.now()));
+ video.addEventListener("seeking",()=>{seeks++;endWait(performance.now());});
+ video.addEventListener("ended",()=>endWait(performance.now()));
+ video.addEventListener("error",report);
+ s.timer=setInterval(report,1000);sessions.push(s);video.src=url;video.play().catch(()=>{labStatus.textContent="اضغط تشغيل في المشغّل إذا منع المتصفح التشغيل التلقائي.";});report();
+}
+document.getElementById("local-start").addEventListener("click",()=>{
+ const files=[...document.getElementById("media-files").files].slice(0,4);
+ if(!files.length){labStatus.textContent="اختر ملف فيديو محلي أولاً.";return;}
+ stopAll();for(const [i,file] of files.entries())startTile(URL.createObjectURL(file),"ملف محلي "+(i+1),true);
+ labStatus.textContent="تشغيل محلي؛ حد الاختبار خمس دقائق.";
+});
+document.getElementById("remote-start").addEventListener("click",()=>{
+ const url=safeMediaUrl(urlInput.value);
+ if(webActive){labStatus.textContent="أغلق مختبر الويب أولاً وتأكد من توقفه.";return;}
+ if(!authorized.checked||!url){labStatus.textContent="يلزم تأكيد الصلاحية ورابط HTTPS صحيح.";return;}
+ stopAll();startTile(url,"جلسة اختبار مصدر واحدة",false);urlInput.value="";authorized.checked=false;
+ labStatus.textContent="اختبار مباشر من المتصفح، وليس عبر محرك BLOFY؛ حد الاختبار خمس دقائق.";
+});
+document.getElementById("stop-all").addEventListener("click",()=>{stopAll();urlInput.value="";entries=[];playlistGeneration++;playlist.replaceChildren(new Option("اختر قناة",""));document.getElementById("playlist-file").value="";authorized.checked=false;labStatus.textContent="أوقفت الجلسات ومسحت روابط القائمة من الذاكرة.";});
+window.addEventListener("pagehide",stopAll);
+const webResult=document.getElementById("web-result"),webStart=document.getElementById("web-start"),webStop=document.getElementById("web-stop"),webCheck=document.getElementById("web-check");
+let webBusy=false,webActive=false;
+async function webAction(action){
+ if(webBusy)return;
+ if(action==="start"&&!document.getElementById("web-authorized").checked){webResult.textContent="أكد صلاحية اشتراك الاختبار أولاً.";return;}
+ webBusy=true;webStart.disabled=webStop.disabled=webCheck.disabled=true;
+ try{
+  if(action==="start"){stopAll();document.getElementById("web-authorized").checked=false;}
+  const r=await fetch("/api/browser-"+action,{method:action==="status"?"GET":"POST",headers:{"X-Blofy-Local":token},cache:"no-store"});
+  if(!r.ok)throw Error("HTTP "+r.status);
+  const d=await r.json();
+  webActive=["opening","running","busy","stopping"].includes(d.status);
+  const labels={opening:"فتح المتصفح",running:"جلسة مفتوحة",stopped:"أُغلقت الجلسة",stopping:"جارٍ الإغلاق",busy:"جلسة موجودة بالفعل",idle:"لا توجد جلسة",unavailable:"المتطلبات غير مثبتة",error:"تعذر تشغيل المختبر"};
+  webResult.textContent=(labels[d.status]||d.status)+(d.reason?" · "+d.reason:"")+(d.secondsRemaining!==undefined?" · متبقي "+d.secondsRemaining+" ثانية":"");
+  for(const [i,v] of (d.videos||[]).entries())webResult.textContent+="\nمشغل "+(i+1)+" · "+(v.error?"خطأ "+v.error:v.paused?"متوقف":v.seeking?"انتقال":v.readyState<3?"انتظار":"تشغيل")+" · "+v.width+"×"+v.height+" · موضع "+fmt(v.currentTime)+" ث · إطارات مفقودة "+fmt(v.droppedFrames)+"/"+fmt(v.totalFrames)+" · عدم تقدم عداد الإطارات (تقريبي): "+fmt(v.qoe?.noFrameProgressMs)+" ms · انتظار: "+fmt(v.qoe?.waitingMs)+" ms · رجوع الموضع: "+fmt(v.qoe?.backwardPositionEvents);
+  if(action==="status"&&d.status==="running"&&!d.videos?.length)webResult.textContent+="\nلم يظهر عنصر فيديو بعد. سجل الدخول واختر قناة في النافذة المفتوحة.";
+ }catch(e){webResult.textContent="تعذر الاتصال بالمختبر: "+e.message;}finally{webBusy=false;webStart.disabled=webStop.disabled=webCheck.disabled=false;}
+}
+webStart.addEventListener("click",()=>webAction("start"));
+webStop.addEventListener("click",()=>webAction("stop"));
+webCheck.addEventListener("click",()=>webAction("status"));
+
+const scenarios={code:"BLOFY Code",xtream:"Xtream",m3u:"M3U",same:"قناة واحدة / عدة مشاهدين",different:"قنوات مختلفة"};
+const scenarioRun=document.getElementById("scenario-run"),scenarioClear=document.getElementById("scenario-clear"),scenarioExport=document.getElementById("scenario-export"),scenarioStatus=document.getElementById("scenario-status"),scenarioResults=document.getElementById("scenario-results");
+let scenarioHistory=[];
+function countDelta(before,after,key,category="metrics"){
+ if(!before?.ok||!after?.ok||!before.instance||before.instance!==after.instance||before.version!==after.version)return null;
+ const a=before[category]?.[key],b=after[category]?.[key];
+ return Number.isSafeInteger(a)&&Number.isSafeInteger(b)&&a>=0&&b>=a?b-a:null;
+}
+function comparisonRows(first,last){
+ return ["HostBrr","Linode"].map(name=>{
+  const a=first.servers[name],b=last.servers[name];
+  return {server:name,version:b?.version??null,feedsStart:a?.metrics?.activeFeeds??null,feedsEnd:b?.metrics?.activeFeeds??null,viewersStart:a?.metrics?.viewers??null,viewersEnd:b?.metrics?.viewers??null,reconnects:countDelta(a,b,"upstreamReconnects"),eof:countDelta(a,b,"fanout_upstream_ended","failureReasons"),outages:countDelta(a,b,"sourceOutages"),slow:countDelta(a,b,"slowViewerDisconnects"),scope:"host-wide relay counters"};
+ });
+}
+function showScenarios(){
+ const table=el("table"),head=el("tr");for(const name of ["السيناريو","السيرفر","مدة اللقطتين (ث)","القنوات","المشاهدون","إعادة الاتصال","EOF","الانقطاعات","بطء استقبال"])head.append(el("th",name));table.append(head);
+ for(const item of scenarioHistory)for(const r of item.rows){const tr=el("tr");for(const v of [scenarios[item.mode],r.server,item.elapsedSeconds,fmt(r.feedsStart)+" ← "+fmt(r.feedsEnd),fmt(r.viewersStart)+" ← "+fmt(r.viewersEnd),r.reconnects,r.eof,r.outages,r.slow])tr.append(el("td",fmt(v)));table.append(tr);}
+ scenarioResults.replaceChildren(table);scenarioExport.disabled=scenarioHistory.length===0;
+}
+scenarioRun.addEventListener("click",async()=>{
+ if(button.disabled||compare.disabled)return;
+ const mode=document.getElementById("scenario").value,duration=Number(document.getElementById("scenario-duration").value);
+ if(!Object.hasOwn(scenarios,mode)||![60,120,180].includes(duration))return;
+ scenarioRun.disabled=scenarioClear.disabled=button.disabled=compare.disabled=true;
+ try{
+  scenarioStatus.textContent="جمع لقطة البداية؛ أبقِ القناة والجودة وطريقة التشغيل كما هي.";
+  const first=await snapshot();const start=performance.now();
+  scenarioStatus.textContent="القياس جارٍ لمدة "+duration+" ثانية.";
+  await new Promise(resolve=>setTimeout(resolve,duration*1000));
+  const last=await snapshot();
+  const item={mode,operatorLabel:true,elapsedSeconds:Math.round((performance.now()-start)/1000),firstAt:first.collectedAt,lastAt:last.collectedAt,rows:comparisonRows(first,last)};
+  scenarioHistory.push(item);if(scenarioHistory.length>20)scenarioHistory.shift();
+  showScenarios();scenarioStatus.textContent="تم القياس. النتائج تخص المحرك بالكامل ولا تثبت جودة الصورة أو أن المسار المحدد مر عبره.";
+ }catch(e){scenarioStatus.textContent="تعذر القياس: "+e.message;}finally{scenarioRun.disabled=scenarioClear.disabled=button.disabled=compare.disabled=false;}
+});
+scenarioClear.addEventListener("click",()=>{scenarioHistory=[];showScenarios();scenarioStatus.textContent="تم مسح النتائج من ذاكرة الصفحة.";});
+scenarioExport.addEventListener("click",()=>{
+ const u=URL.createObjectURL(new Blob([JSON.stringify({scope:"operator-labelled sequential scenarios, host-wide transport only",runs:scenarioHistory},null,2)],{type:"application/json"}));
+ const a=el("a");a.href=u;a.download="blofy-comparison-"+Date.now()+".json";a.click();setTimeout(()=>URL.revokeObjectURL(u),1000);
+});
+const runButton=document.getElementById("synthetic-run"),runResult=document.getElementById("synthetic-result");
+runButton.addEventListener("click",async()=>{
+ runButton.disabled=true;runResult.textContent="اختبار محلي جارٍ؛ لا توجد اتصالات بالمصدر الحقيقي.";
+ try{
+  const r=await fetch("/api/synthetic-test",{method:"POST",headers:{"X-Blofy-Local":token},cache:"no-store"});
+  if(!r.ok)throw Error("HTTP "+r.status);
+  const d=await r.json();
+  runResult.textContent=d.cases?("150 مشاهدًا / قناة واحدة: "+(d.cases["1"]?"نجح":"لم ينجح")+" · 150 مشاهدًا / 16 قناة: "+(d.cases["16"]?"نجح":"لم ينجح")+" · "+(d.status==="pass"?"نجح الاختبار الاصطناعي":"الاختبار غير مكتمل أو فشل")):("تعذر الاختبار: "+(d.reason||d.status));
+ }catch(e){runResult.textContent="تعذر الاختبار المحلي: "+e.message;}finally{runButton.disabled=false;}
+});
+</script></body></html>
