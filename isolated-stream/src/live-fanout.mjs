@@ -49,6 +49,38 @@ export function alignedTsBootstrap(chunks){
   return Buffer.alloc(0);
 }
 
+// Prefer a recent PAT followed by a video PES start marked random-access.
+ // This is a transport hint, not proof of an IDR or successful decoding.
+ // The returned suffix is contiguous with the live tail; never edit or
+ // remove bytes from established viewers. Fall back to ordinary alignment.
+export function keyframeBootstrapSuffix(aligned){
+  let pat=-1,best=-1;
+  const packet=188;
+  for(let p=0;p+packet<=aligned.length;p+=packet){
+    if(aligned[p]!==0x47)return {bytes:aligned,selected:false};
+    const flags=aligned[p+1],pid=((flags&31)<<8)|aligned[p+2];
+    const header=aligned[p+3],control=(header>>4)&3;
+    if((flags&0x80)||(header&0xc0)||!(control&1)||!(flags&0x40))continue;
+    let pos=p+4,randomAccess=false;
+    if(control&2){
+      const length=aligned[pos];
+      if(length>182)continue;
+      randomAccess=length>0&&!!(aligned[pos+1]&0x40);
+      pos+=1+length;
+    }
+    const end=p+packet;
+    if(pid===0&&pos<end){
+      const table=pos+1+aligned[pos];
+      if(table+8<=end&&aligned[table]===0&&
+         (aligned[table+1]&0x80)&&((aligned[table+5]&1)!==0))pat=p;
+    }else if(pat>=0&&randomAccess&&pos+4<=end&&
+      aligned[pos]===0&&aligned[pos+1]===0&&aligned[pos+2]===1&&
+      aligned[pos+3]>=0xe0&&aligned[pos+3]<=0xef){
+      best=pat;
+    }
+  }
+  return best>=0?{bytes:aligned.subarray(best),selected:true}:{bytes:aligned,selected:false};
+}
 export function relayViewerPaceDeadline(row,now){
   if(!Number.isFinite(row.viewerPaceWindowAt)||now<row.viewerPaceWindowAt||
      now-row.viewerPaceWindowAt>=10000){
@@ -65,7 +97,7 @@ export function createLiveFanout({
   providerCooldownMs=2000,maxProviderCooldownMs=30000,
   reconnectOnUpstreamEnd=false,maxReconnectAttempts=3,
   initialTransientRetries=0,redirectSourceOrigin='',onEvent=()=>{},
-  lateJoinReplayBytes=256*1024,lateJoinReplayAgeMs=3000,reconnectDiscontinuity=false,replayEvidence=false,adaptiveFlapPacing=false,smartBootstrap=false,outputClockEvidence=false,
+  lateJoinReplayBytes=256*1024,lateJoinReplayAgeMs=3000,reconnectDiscontinuity=false,replayEvidence=false,adaptiveFlapPacing=false,smartBootstrap=false,outputClockEvidence=false,keyframeBootstrap=false,
   maxViewerQueueBytes=2*1024*1024,acquireIngressHold=createRelayIngressHold()
 }={}){
   if(!Number.isInteger(maxFeeds)||maxFeeds<1||maxFeeds>64||
@@ -172,7 +204,7 @@ export function createLiveFanout({
     maxInputChunkBytes:0,maxQueuedAtSlowDisconnectBytes:0,
     initialRetries:0,reconnectRecovered:0,sourceOutages:0,
     lateJoinReplays:0,lateJoinReplayBytes:0,
-    viewerPaceWaits:0,viewerPaceWaitMs:0,maxViewerPaceWaitMs:0,viewerPaceBudgetExhausted:0,staleBootstrapChunksSkipped:0,reconnectDiscontinuityMarkedPids:0,reconnectDiscontinuityInsertedPackets:0,discardedPartialTsBytes:0,adaptiveFlapBackoffs:0,bootstrapAlignmentSkipped:0,bootstrapAlignmentTrimmedBytes:0};
+    viewerPaceWaits:0,viewerPaceWaitMs:0,maxViewerPaceWaitMs:0,viewerPaceBudgetExhausted:0,staleBootstrapChunksSkipped:0,reconnectDiscontinuityMarkedPids:0,reconnectDiscontinuityInsertedPackets:0,discardedPartialTsBytes:0,adaptiveFlapBackoffs:0,bootstrapAlignmentSkipped:0,bootstrapAlignmentTrimmedBytes:0,keyframeBootstrapSelections:0,keyframeBootstrapFallbacks:0,keyframeBootstrapTrimmedBytes:0};
   // Fixed allowlist of diagnostic categories. Never report upstream URL,
   // username/password, IP, ticket or exception message in public metrics.
   const failureReasons=Object.create(null);
@@ -280,7 +312,12 @@ export function createLiveFanout({
       const aligned=alignedTsBootstrap(chunks);
       if(!aligned.length){counters.bootstrapAlignmentSkipped++;return;}
       counters.bootstrapAlignmentTrimmedBytes+=row.recentBytes-aligned.length;
-      chunks=[aligned];
+      if(keyframeBootstrap===true){
+        const candidate=keyframeBootstrapSuffix(aligned);
+        if(candidate.selected){counters.keyframeBootstrapSelections++;counters.keyframeBootstrapTrimmedBytes+=aligned.length-candidate.bytes.length;}
+        else counters.keyframeBootstrapFallbacks++;
+        chunks=[candidate.bytes];
+      }else chunks=[aligned];
     }
     for(const chunk of chunks){
       if(viewer.writableLength+chunk.length>maxViewerQueueBytes){
