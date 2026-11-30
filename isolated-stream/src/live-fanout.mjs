@@ -26,6 +26,14 @@ export function relayRetryDelayMs(attempt,channelNumber,activeFeeds,reason='',me
 
 // Bound cumulative upstream pacing across consecutive bursts, not just slices
 // of one burst. A slow sole viewer must not progressively delay a live feed.
+// Optional V5 flap pacing: retain rapid first recovery but avoid an endless
+// 100ms reconnect loop when a source repeatedly ends after 8–15 seconds.
+// No new request, extra slot, viewer disconnect or relaxed release guard.
+export function relayFlapDelayMs(base,shortEnds){
+  if(shortEnds<3)return base;
+  return Math.max(base,Math.min(2000,250*2**Math.min(3,shortEnds-2)));
+}
+
 export function relayViewerPaceDeadline(row,now){
   if(!Number.isFinite(row.viewerPaceWindowAt)||now<row.viewerPaceWindowAt||
      now-row.viewerPaceWindowAt>=10000){
@@ -42,7 +50,7 @@ export function createLiveFanout({
   providerCooldownMs=2000,maxProviderCooldownMs=30000,
   reconnectOnUpstreamEnd=false,maxReconnectAttempts=3,
   initialTransientRetries=0,redirectSourceOrigin='',onEvent=()=>{},
-  lateJoinReplayBytes=256*1024,lateJoinReplayAgeMs=3000,reconnectDiscontinuity=false,replayEvidence=false,
+  lateJoinReplayBytes=256*1024,lateJoinReplayAgeMs=3000,reconnectDiscontinuity=false,replayEvidence=false,adaptiveFlapPacing=false,
   maxViewerQueueBytes=2*1024*1024,acquireIngressHold=createRelayIngressHold()
 }={}){
   if(!Number.isInteger(maxFeeds)||maxFeeds<1||maxFeeds>64||
@@ -146,7 +154,7 @@ export function createLiveFanout({
     maxInputChunkBytes:0,maxQueuedAtSlowDisconnectBytes:0,
     initialRetries:0,reconnectRecovered:0,sourceOutages:0,
     lateJoinReplays:0,lateJoinReplayBytes:0,
-    viewerPaceWaits:0,viewerPaceWaitMs:0,maxViewerPaceWaitMs:0,viewerPaceBudgetExhausted:0,staleBootstrapChunksSkipped:0,reconnectDiscontinuityMarkedPids:0,reconnectDiscontinuityInsertedPackets:0,discardedPartialTsBytes:0};
+    viewerPaceWaits:0,viewerPaceWaitMs:0,maxViewerPaceWaitMs:0,viewerPaceBudgetExhausted:0,staleBootstrapChunksSkipped:0,reconnectDiscontinuityMarkedPids:0,reconnectDiscontinuityInsertedPackets:0,discardedPartialTsBytes:0,adaptiveFlapBackoffs:0};
   // Fixed allowlist of diagnostic categories. Never report upstream URL,
   // username/password, IP, ticket or exception message in public metrics.
   const failureReasons=Object.create(null);
@@ -439,7 +447,7 @@ export function createLiveFanout({
   }
   async function pump(row){
     let everDelivered=false,failedAttempts=0,initialFailures=0;
-    let reopening=false;
+    let reopening=false,shortEnds=0;
     const pendingReleases=[];
     let hold;
     try{
@@ -657,7 +665,15 @@ export function createLiveFanout({
         }
         if(!retry)break;
         const retryNumber=everDelivered?failedAttempts:initialFailures;
-        const delay=relayRetryDelayMs(retryNumber,row.channelNumber,feeds.size,row.lastFailureReason,row.lastUpstreamMediaDurationMs);
+        let delay=relayRetryDelayMs(retryNumber,row.channelNumber,feeds.size,row.lastFailureReason,row.lastUpstreamMediaDurationMs);
+        if(adaptiveFlapPacing===true&&everDelivered){
+          const duration=row.lastUpstreamMediaDurationMs;
+          if(duration!==null&&duration>=60000)shortEnds=0;
+          else if(row.lastFailureReason==='fanout_upstream_ended'&&duration!==null&&duration<30000)shortEnds=Math.min(6,shortEnds+1);
+          const paced=relayFlapDelayMs(delay,shortEnds);
+          if(paced>delay)counters.adaptiveFlapBackoffs++;
+          delay=paced;
+        }
         row.lastRetryDelayMs=delay;
         try{await sleep(delay,undefined,{signal:row.controller.signal});}
         catch(error){if(!row.controller.signal.aborted)throw error;break;}
