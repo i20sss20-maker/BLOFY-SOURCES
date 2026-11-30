@@ -52,3 +52,17 @@ jobs:
       # Railway builds this Dockerfile and runs npm test in the image.
       # Exercise the exact Docker context, not only repository-local npm test.
       - run: docker build -f Dockerfile -t blofy-isolated-stream-ci .
+
+  continuity-v5-real-fixtures:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Ensure FFmpeg with libx264
+        run: |
+          if ! command -v ffmpeg >/dev/null; then sudo apt-get update && sudo apt-get install -y ffmpeg; fi
+          ffmpeg -hide_banner -encoders 2>/dev/null | grep libx264
+      - run: node isolated-stream/qa/continuity-v5-real-fixtures.mjs
