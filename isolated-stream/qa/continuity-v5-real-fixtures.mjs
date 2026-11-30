@@ -1,6 +1,6 @@
 // Real FFmpeg-generated fixtures only. No provider connections or customer data.
 import {execFileSync} from 'node:child_process';
-import {mkdtempSync,readFileSync,rmSync} from 'node:fs';
+import {mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createServer} from 'node:http';
@@ -94,9 +94,9 @@ async function relayCheck(a,b){
     acquireIngressHold:async()=>({ok:true,close:async()=>true}),
     maxFeeds:1,maxViewersPerFeed:2,maxTotalViewers:2,
     reconnectOnUpstreamEnd:true,reconnectDiscontinuity:true,replayEvidence:true,
-    adaptiveFlapPacing:true,smartBootstrap:true
+    adaptiveFlapPacing:true,smartBootstrap:true,outputClockEvidence:true
   });
-  const srv=createServer((req,res)=>{void relay.handle(req,res,'https://fixture.example/live/1.ts',{licensedSourceId:'fixture',providerMaxConcurrentFeeds:1});});
+  const srv=createServer((req,res)=>{void relay.handle(req,res,'https://fixture.example/live/1.ts',{licensedSourceId:'cbb2c574-6010-4db7-a20d-7a23dac9b908',providerMaxConcurrentFeeds:1});});
   srv.listen(0,'127.0.0.1');await once(srv,'listening');
   const addr=srv.address(),url='http://127.0.0.1:'+addr.port+'/live';
   const abort=new AbortController(),timer=setTimeout(()=>abort.abort(),15000);
@@ -125,10 +125,26 @@ async function relayCheck(a,b){
     };
     const received=await Promise.all(readers.map(readExactly));
     for(const bytes of received)assert.deepEqual(bytes,expected);
+    // Decode the actual concatenated relay output on each reader. Reset
+    // presentation timestamps only in this offline hash test so the output
+    // muxer cannot hide decoded pictures by dropping duplicate timestamps.
+    // This does not prove continuous real-time presentation or repair PTS.
+    for(const [index,bytes] of received.entries()){
+      const captured=join(dir,'relayed-'+index+'.ts');
+      writeFileSync(captured,bytes);
+      const hashes=cmd('ffmpeg',['-v','error','-xerror','-i',captured,
+        '-map','0:v:0','-vf','setpts=N/25/TB','-fps_mode','passthrough','-f','framemd5','-'])
+        .toString().split('\n').filter(l=>/^\s*\d+,/.test(l)).map(l=>l.split(',').at(-1).trim());
+      assert.deepEqual(hashes,[...a.hashes,...b.hashes],'decoded pictures must retain their exact order across EOF');
+      const pcm=cmd('ffmpeg',['-v','error','-xerror','-i',captured,'-map','0:a:0','-ac','1','-ar','48000','-f','s16le','-']);
+      assert.ok(pcm.length>=7*48000*2 && pcm.length<=9*48000*2,'both source sessions must decode audio');
+      console.log(JSON.stringify({case:'decoded_relay_output',viewer:index+1,decodedVideoFrames:hashes.length,decodedAudioSamples:pcm.length/2,exactFrameOrderVerified:true,realTimePresentationVerified:false}));
+    }
     const stats=relay.stats();
     assert.equal(opens,2);assert.equal(peakActive,1);
     assert.equal(stats.channels[0].transportClock.backwardAcross,1);
     assert.equal(stats.channels[0].replayEvidence.matchedWindows,0);
+    assert.ok(stats.channels[0].outputTransportClock.signalledDiscontinuities>0);
     console.log(JSON.stringify({case:'actual_fanout_two_viewers_clean_eof',viewers:2,upstreamSessions:opens,peakActiveUpstream:peakActive,exactOutputVerified:true,clockBackwardAcross:stats.channels[0].transportClock.backwardAcross,payloadOverlapWindows:stats.channels[0].replayEvidence.matchedWindows,decodedContinuityAcrossBoundaryVerified:false}));
     await Promise.all(readers.map(r=>r.cancel().catch(()=>{})));
   }finally{clearTimeout(timer);abort.abort();relay.close();srv.closeAllConnections();await new Promise(r=>srv.close(r));}
