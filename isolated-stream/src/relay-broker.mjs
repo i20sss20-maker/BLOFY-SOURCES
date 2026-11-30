@@ -66,6 +66,16 @@ function permittedReturnHeaders(response){
   }
   return headers;
 }
+// Preserve the default guard and allow only a bounded operator-controlled
+// queue experiment. Invalid configuration fails before serving media.
+export function relayViewerQueueLimit(value){
+  if(value===undefined)return 2*1024*1024;
+  if(typeof value!=='string'||!/^\d+$/.test(value))throw new Error('relay_viewer_queue_invalid');
+  const bytes=Number(value);
+  if(!Number.isSafeInteger(bytes)||bytes<512*1024||bytes>4*1024*1024)
+    throw new Error('relay_viewer_queue_invalid');
+  return bytes;
+}
 export function createRelayBroker({
   sharedToken='',fetchImpl=fetch,lookup,clock=Date.now,issueToken=()=>randomBytes(24).toString('hex'),
   maxTickets=MAX_TICKETS,redirectSourceOrigin='',firstByteTimeoutMs=12000,
@@ -148,6 +158,8 @@ export function createRelayBroker({
   const rejectDrain=res=>respond(res,503,{ok:false,code:'relay_draining'},{'retry-after':'3'});
   const fanout=createLiveFanout({fetchImpl,lookup,firstByteTimeoutMs,maxFeeds:sharedLiveMaxFeeds,maxViewersPerFeed:sharedLiveMaxViewersPerFeed,maxTotalViewers:sharedLiveMaxTotalViewers,
     redirectSourceOrigin,reconnectOnUpstreamEnd:sharedLiveEnabled===true,
+    maxViewerQueueBytes:relayViewerQueueLimit(runtimeLeaseEnv.BLOFY_RELAY_VIEWER_QUEUE_BYTES),
+    outputClockEvidence:runtimeLeaseEnv.BLOFY_RELAY_OUTPUT_CLOCK_PROBE==='1',
     initialTransientRetries:sharedLiveEnabled===true?1:0,
     reconnectDiscontinuity:runtimeLeaseEnv.BLOFY_RELAY_TS_DISCONTINUITY==='1',
     replayEvidence:runtimeLeaseEnv.BLOFY_RELAY_TS_REPLAY_EVIDENCE==='1',
