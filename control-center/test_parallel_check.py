@@ -2,7 +2,7 @@
 import unittest
 from unittest.mock import patch, AsyncMock
 import time
-from parallel_check import run_parallel, mix_m3u, account_identity, mode_summary
+from parallel_check import run_parallel, mix_m3u, account_identity, mode_summary, common_channel
 from urllib.parse import urlsplit, parse_qs
 
 class ParallelTests(unittest.IsolatedAsyncioTestCase):
@@ -24,7 +24,7 @@ class ParallelTests(unittest.IsolatedAsyncioTestCase):
             slot["row"]["result"]="picture_observed"
         async def cleanup(slot):slot["row"]["logoutConfirmed"]=True
         report={}
-        with patch("parallel_check.prepare",prepare),patch("parallel_check.start_live",start),patch("parallel_check.sample",sample),patch("parallel_check.cleanup",cleanup):
+        with patch("parallel_check.prepare",prepare),patch("parallel_check.read_channels",AsyncMock(return_value={"123":"Fixture channel"})),patch("parallel_check.find_channel",AsyncMock()),patch("parallel_check.start_live",start),patch("parallel_check.sample",sample),patch("parallel_check.cleanup",cleanup):
             await run_parallel(None,self.accounts(),"a"*64,0,report,lambda:None,login_spacing=0)
         self.assertEqual(report["prepared"],30)
         self.assertEqual(report["pictureObserved"],30)
@@ -60,3 +60,8 @@ class MixedModesTests(unittest.TestCase):
         self.assertNotIn("p&+?=",result[-1]["url"])
     def test_summary_has_counts_not_credentials(self):
         self.assertEqual(mode_summary([{"mode":"m3u","result":"picture_observed","logoutConfirmed":True}]),{"m3u":{"total":1,"results":{"picture_observed":1},"logoutConfirmed":1}})
+
+    def test_channel_intersection(self):
+        self.assertEqual(common_channel([{"1":"One","2":"Two"},{"3":"Three","2":"Two"}]),("2","Two"))
+        self.assertIsNone(common_channel([{"1":"One"},{"1":"Other"}]))
+        self.assertIsNone(common_channel([{"1":"One"},{"2":"Two"}]))
