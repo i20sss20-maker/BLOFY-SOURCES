@@ -3,6 +3,9 @@ import {execFileSync} from 'node:child_process';
 import {mkdtempSync,readFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {createServer} from 'node:http';
+import {once} from 'node:events';
+import {createLiveFanout} from '../src/live-fanout.mjs';
 import assert from 'node:assert/strict';
 import {createTsClockProbe} from '../src/ts-clock-probe.mjs';
 import {createTsReplayProbe} from '../src/ts-replay-probe.mjs';
@@ -60,7 +63,78 @@ function check(a,b,expectReplay){
     clockBackwardAcross:c.backwardAcross,payloadOverlapWindows:r.matchedWindows,
     outputPayloadPreserved:true,decodedContinuityAcrossBoundaryVerified:false}));
 }
+// End-to-end test of the actual fanout, not only its individual helpers.
+// Upstream is an injected, entirely synthetic Response. One licensed source,
+// two local viewers, forced EOF, and a second session with new video.
+async function relayCheck(a,b){
+  let opens=0,active=0,peakActive=0;
+  let firstController,secondController;
+  let releaseFirst,releaseSecond;
+  const firstGate=new Promise(r=>releaseFirst=r),secondGate=new Promise(r=>releaseSecond=r);
+  const relay=createLiveFanout({
+    lookup:async()=>[{address:'8.8.8.8',family:4}],
+    fetchImpl:async()=>{
+      const n=++opens;active++;peakActive=Math.max(peakActive,active);
+      assert.ok(n<=2,'unexpected third upstream request');
+      let finished=false;
+      const finish=()=>{if(!finished){finished=true;active--;}};
+      return new Response(new ReadableStream({
+        start(controller){
+          if(n===1)firstController=controller;else secondController=controller;
+          const gate=n===1?firstGate:secondGate,bytes=n===1?a.bytes:b.bytes;
+          void gate.then(()=>{
+            if(finished)return;
+            for(let i=0;i<bytes.length;i+=7919)controller.enqueue(bytes.subarray(i,i+7919));
+            if(n===1){finish();controller.close();}
+          });
+        },
+        cancel(){finish();}
+      }),{headers:{'Content-Type':'video/mp2t'}});
+    },
+    acquireIngressHold:async()=>({ok:true,close:async()=>true}),
+    maxFeeds:1,maxViewersPerFeed:2,maxTotalViewers:2,
+    reconnectOnUpstreamEnd:true,reconnectDiscontinuity:true,replayEvidence:true,
+    adaptiveFlapPacing:true,smartBootstrap:true
+  });
+  const srv=createServer((req,res)=>{void relay.handle(req,res,'https://fixture.example/live/1.ts',{licensedSourceId:'fixture',providerMaxConcurrentFeeds:1});});
+  srv.listen(0,'127.0.0.1');await once(srv,'listening');
+  const addr=srv.address(),url='http://127.0.0.1:'+addr.port+'/live';
+  const abort=new AbortController(),timer=setTimeout(()=>abort.abort(),15000);
+  const waitFor=async fn=>{
+    const until=Date.now()+5000;
+    while(!fn()){if(Date.now()>until)throw Error('relay fixture wait timed out');await new Promise(r=>setTimeout(r,10));}
+  };
+  try{
+    const pa=fetch(url,{signal:abort.signal}),pb=fetch(url,{signal:abort.signal});
+    await waitFor(()=>relay.stats().viewers===2&&!!firstController);
+    releaseFirst();
+    const responses=await Promise.all([pa,pb]);
+    assert.ok(responses.every(r=>r.status===200));
+    await waitFor(()=>!!secondController);
+    releaseSecond();
+    const marker=createTsReconnectDiscontinuity({mark:true});
+    const chunks=[];
+    for(let i=0;i<b.bytes.length;i+=7919)chunks.push(marker.push(b.bytes.subarray(i,i+7919)));
+    marker.finish();
+    const expected=Buffer.concat([a.bytes,...chunks]);
+    const readers=responses.map(r=>r.body.getReader());
+    const readExactly=async reader=>{
+      const parts=[];let size=0;
+      while(size<expected.length){const {done,value}=await reader.read();assert.equal(done,false);parts.push(Buffer.from(value));size+=value.length;}
+      return Buffer.concat(parts);
+    };
+    const received=await Promise.all(readers.map(readExactly));
+    for(const bytes of received)assert.deepEqual(bytes,expected);
+    const stats=relay.stats();
+    assert.equal(opens,2);assert.equal(peakActive,1);
+    assert.equal(stats.channels[0].transportClock.backwardAcross,1);
+    assert.equal(stats.channels[0].replayEvidence.matchedWindows,0);
+    console.log(JSON.stringify({case:'actual_fanout_two_viewers_clean_eof',viewers:2,upstreamSessions:opens,peakActiveUpstream:peakActive,exactOutputVerified:true,clockBackwardAcross:stats.channels[0].transportClock.backwardAcross,payloadOverlapWindows:stats.channels[0].replayEvidence.matchedWindows,decodedContinuityAcrossBoundaryVerified:false}));
+    await Promise.all(readers.map(r=>r.cancel().catch(()=>{})));
+  }finally{clearTimeout(timer);abort.abort();relay.close();srv.closeAllConnections();await new Promise(r=>srv.close(r));}
+}
 try{
   const a=fixture('original','null'),b=fixture('different','negate');
   check(a,a,true);check(a,b,false);
+  await relayCheck(a,b);
 }finally{rmSync(dir,{recursive:true,force:true});}
