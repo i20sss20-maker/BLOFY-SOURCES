@@ -24,7 +24,7 @@ function fixture(name,filter){
     .split('\n').filter(l=>/^\s*\d+,/.test(l)).map(l=>l.split(',').at(-1).trim());
   assert.equal(hashes.length,100);
   cmd('ffmpeg',['-v','error','-xerror','-i',path,'-map','0:a:0','-f','null','-']);
-  return {bytes:readFileSync(path),hashes};
+  return {bytes:readFileSync(path),hashes,path};
 }
 function feed(probe,b){probe.beginSession();for(let i=0;i<b.length;i+=7919)probe.push(b.subarray(i,i+7919));}
 function check(a,b,expectReplay){
@@ -149,8 +149,48 @@ async function relayCheck(a,b){
     await Promise.all(readers.map(r=>r.cancel().catch(()=>{})));
   }finally{clearTimeout(timer);abort.abort();relay.close();srv.closeAllConnections();await new Promise(r=>srv.close(r));}
 }
+// Offline proof of a candidate repair: remux known session boundaries,
+ // without transcoding or altering the elementary video. Not a live buffer,
+ // and never enabled in production. Derive the session span from all tracks.
+function timelinePackets(path,selector){
+  const {packets}=JSON.parse(cmd('ffprobe',['-v','error','-select_streams',selector,
+    '-show_packets','-show_entries','packet=dts_time,duration_time','-of','json',path]).toString());
+  assert.ok(packets.length);
+  return packets.map(p=>{
+    const dts=Number(p.dts_time),duration=Number(p.duration_time);
+    assert.ok(Number.isFinite(dts)&&Number.isFinite(duration)&&duration>0);
+    return {dts,duration};
+  });
+}
+function regressions(packets){
+  return packets.slice(1).filter((p,i)=>p.dts<=packets[i].dts).length;
+}
+function timelineRepairLab(a,b){
+  const raw=join(dir,'raw-boundary.ts'),repaired=join(dir,'timeline-remux.ts'),list=join(dir,'sessions.ffconcat');
+  const marker=createTsReconnectDiscontinuity({mark:true});
+  writeFileSync(raw,Buffer.concat([a.bytes,marker.push(b.bytes)]));marker.finish();
+  const rawV=timelinePackets(raw,'v:0'),rawA=timelinePackets(raw,'a:0');
+  assert.ok(regressions(rawV)>0,'fixture must expose the raw DTS reset');
+  const tracks=[...timelinePackets(a.path,'v:0'),...timelinePackets(a.path,'a:0')];
+  const duration=Math.ceil((Math.max(...tracks.map(p=>p.dts+p.duration))-Math.min(...tracks.map(p=>p.dts)))*1000)/1000;
+  writeFileSync(list,"ffconcat version 1.0\nfile 'original.ts'\nduration "+duration.toFixed(6)+"\nfile 'different.ts'\n");
+  cmd('ffmpeg',['-v','error','-y','-f','concat','-safe','1','-i',list,
+    '-map','0:v:0','-map','0:a:0','-c','copy','-f','mpegts',repaired]);
+  const fixedV=timelinePackets(repaired,'v:0'),fixedA=timelinePackets(repaired,'a:0');
+  assert.equal(regressions(fixedV),0);assert.equal(regressions(fixedA),0);
+  const hashes=cmd('ffmpeg',['-v','error','-xerror','-i',repaired,'-map','0:v:0',
+    '-fps_mode','passthrough','-f','framemd5','-']).toString().split('\n')
+    .filter(l=>/^\s*\d+,/.test(l)).map(l=>l.split(',').at(-1).trim());
+  assert.deepEqual(hashes,[...a.hashes,...b.hashes]);
+  cmd('ffmpeg',['-v','error','-xerror','-i',repaired,'-map','0:a:0','-f','null','-']);
+  console.log(JSON.stringify({case:'offline_session_remux_timeline',rawVideoDtsRegressions:regressions(rawV),
+    rawAudioDtsRegressions:regressions(rawA),remuxVideoDtsRegressions:regressions(fixedV),
+    remuxAudioDtsRegressions:regressions(fixedA),decodedFrames:hashes.length,transcoded:false,
+    liveRepairImplemented:false,realTimePresentationVerified:false}));
+}
 try{
   const a=fixture('original','null'),b=fixture('different','negate');
+  timelineRepairLab(a,b);
   check(a,a,true);check(a,b,false);
   await relayCheck(a,b);
 }finally{rmSync(dir,{recursive:true,force:true});}
