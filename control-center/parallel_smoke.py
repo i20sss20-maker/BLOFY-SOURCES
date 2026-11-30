@@ -8,6 +8,18 @@ from parallel_check import run_parallel, ORIGIN
 tree=ast.parse(Path(__file__).with_name("batch_smoke.py").read_text(encoding="utf-8"))
 HTML=next(ast.literal_eval(n.value) for n in tree.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=="HTML" for t in n.targets))
 
+# Mirror normal search navigation; catalog reads do not play media.
+HTML=HTML.replace('<button data-go="live">Live</button>','<button data-go="live">Live</button><button data-go="search">Search</button>').replace(
+ "app.querySelector('[data-go=\"live\"]').onclick=live;",
+ """app.querySelector('[data-go="live"]').onclick=live;
+ app.querySelector('[data-go="search"]').onclick=()=>{
+   app.innerHTML='<button data-search-kind="live">Live search</button><input id="search-input"><button id="search-submit">Search</button><div id="results"></div>';
+   document.getElementById('search-submit').onclick=()=>{
+     document.getElementById('results').innerHTML='<button data-details="live:123">Fixture channel</button>';
+     document.querySelector('[data-details="live:123"]').onclick=live;
+   };
+ };""")
+
 class Fixture:
     def __init__(self,browser):
         self.browser=browser
@@ -18,6 +30,8 @@ class Fixture:
             url=route.request.url
             if url==ORIGIN+"/":
                 return await route.fulfill(status=200,content_type="text/html",body=HTML)
+            if url==ORIGIN+"/api/page?kind=live&offset=0&limit=36":
+                return await route.fulfill(status=200,content_type="application/json",body='{"items":[{"stream_id":123,"name":"Fixture channel"}]}')
             if url in (ORIGIN+"/api/redeem",ORIGIN+"/api/direct-login",ORIGIN+"/api/logout"):
                 self.calls.append(url.rsplit("/",1)[-1])
                 return await route.fulfill(status=200,content_type="application/json",body='{"ok":true}')
