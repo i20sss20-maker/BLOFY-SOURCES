@@ -31,11 +31,17 @@ export function createStreamingTsRemux(){
    if(!chunk.length)return Promise.resolve();
    writing=true;
    return new Promise((resolve,reject)=>{
-    try{
-      child.stdin.write(chunk,error=>{
-       writing=false;if(error)reject(Error('remux_write_failed'));else resolve();
-      });
-    }catch{writing=false;reject(Error('remux_write_failed'));}
+    let settled=false;
+    const finish=error=>{
+      if(settled)return;settled=true;clearTimeout(timer);writing=false;
+      if(error)reject(Error(error));else resolve();
+    };
+    // A wedged process or output consumer must not pin a source forever.
+    const timer=setTimeout(()=>{
+      void stop();finish('remux_write_timeout');
+    },5000);
+    try{child.stdin.write(chunk,error=>finish(error?'remux_write_failed':null));}
+    catch{finish('remux_write_failed');}
    });
  }
  function end(){
