@@ -11,7 +11,12 @@ export function createStreamingTsRemux(){
    // single-program video canary. Multiprogram/subtitle/data compatibility
    // must be verified separately before any production integration.
    '-protocol_whitelist','pipe','-f','mpegts','-i','pipe:0','-map','0:v:0','-map','0:a','-c','copy',
-   '-muxdelay','0','-f','mpegts','pipe:1'],{stdio:['pipe','pipe','pipe']});
+   '-muxdelay','0','-f','mpegts','pipe:1'],{
+     stdio:['pipe','pipe','pipe'],cwd:'/',
+     // The media subprocess does not need relay credentials, tokens,
+     // proxy variables, or Node's environment. Use trusted system paths.
+     env:{PATH:'/usr/local/bin:/usr/bin:/bin',LANG:'C',LC_ALL:'C'}
+   });
  let stderrBytes=0,writing=false,ended=false,stopped=false,closed=false;
  let spawnFailed=false;
  // Never retain or expose stderr text. FFmpeg diagnostics can contain data
