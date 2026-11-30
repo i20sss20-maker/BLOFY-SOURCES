@@ -324,6 +324,7 @@ export function createLiveFanout({
     // Aggregate-only bandwidth accounting: counts upstream bytes once,
     // outbound bytes as queued writes (not verified network delivery).
     rememberRecent(row,chunk,receivedAt);
+    let queued=0;
     for(const viewer of [...row.viewers]){
       if(viewer.destroyed||viewer.writableEnded){row.viewers.delete(viewer);continue;}
       // Never let a stalled receiver accumulate unbounded data in memory.
@@ -339,11 +340,13 @@ export function createLiveFanout({
       // client. Retain the connection while its bounded queue drains.
       viewer.write(chunk);
       counters.viewerBytesQueued+=chunk.length;
+      queued+=chunk.length;
     }
     if(!row.viewers.size&&!row.idleTimer){
       row.idleTimer=setTimeout(()=>closeFeed(row.key,'idle',row),idleMs);
       row.idleTimer.unref?.();
     }
+    return queued;
   }
   // When the ONLY viewer is backpressured, temporarily pace the provider
   // reader instead of killing a healthy decoder during a short startup burst.
@@ -388,18 +391,19 @@ export function createLiveFanout({
     const sliceBytes=128*1024;
     // Share one pacing budget across an entire upstream chunk. Previously
     // every slice could wait another two seconds, delaying the live reader.
-    let paceDeadline=null;
+    let paceDeadline=null,queued=0;
     for(let offset=0;offset<chunk.length;offset+=sliceBytes){
-      if(row.controller.signal.aborted||feeds.get(row.key)!==row)return;
+      if(row.controller.signal.aborted||feeds.get(row.key)!==row)return queued;
       const size=Math.min(sliceBytes,chunk.length-offset);
       if(row.viewers.size===1&&row.viewers.values().next().value.writableLength+size>maxViewerQueueBytes){
         paceDeadline??=relayViewerPaceDeadline(row,performance.now());
         await paceSoleViewer(row,size,paceDeadline);
       }
-      if(row.controller.signal.aborted||feeds.get(row.key)!==row)return;
-      deliver(row,chunk.length<=sliceBytes?chunk:Buffer.from(chunk.subarray(offset,offset+size)),receivedAt);
+      if(row.controller.signal.aborted||feeds.get(row.key)!==row)return queued;
+      queued+=deliver(row,chunk.length<=sliceBytes?chunk:Buffer.from(chunk.subarray(offset,offset+size)),receivedAt);
       if(offset+size<chunk.length)await yieldIo();
     }
+    return queued;
   }
   function nextChunk(reader,limitMs,attemptController,retireReader=null){
     // A provider that opens a connection but never sends more TS data must
@@ -579,7 +583,7 @@ export function createLiveFanout({
           // Never replay bytes from a previous provider session into a new
           // TS program/codec after reconnect.
           row.recentChunks=[];row.recentBytes=0;
-          const recovering=reopening;
+          const previousDeliveryAt=row.lastMediaAt;
           if(row.sourceStarts===1)event(row,'connected');
           // Viewers retain their HTTP response during a permitted sequential
           // upstream reconnect, preventing an automatic full-screen exit.
@@ -593,15 +597,24 @@ export function createLiveFanout({
               'referrer-policy':'no-referrer','x-frame-options':'DENY',
               'x-content-type-options':'nosniff'});
           }
+          // A split first TS packet may be buffered by the adapter. Do not
+          // report recovery until actual media was queued for a viewer.
+          let deliveredThisSession=false;
+          const queueMedia=async value=>{
+            const queued=await deliverBurst(row,Buffer.from(value),clock());
+            if(queued>0&&!deliveredThisSession){
+              deliveredThisSession=true;
+              if(!everDelivered)recordLatency('startup',row.admittedAt);
+              else if(reopening&&previousDeliveryAt!==null)recordLatency('recovery',previousDeliveryAt);
+              everDelivered=true;
+              if(reopening&&!row.controller.signal.aborted&&row.viewers.size){
+                counters.reconnectRecovered++;reopening=false;
+                event(row,'recovered');
+              }
+            }
+          };
           firstMediaAt=lastMediaAt=clock();
-          if(!everDelivered)recordLatency('startup',row.admittedAt);
-          else if(row.lastMediaAt!==null)recordLatency('recovery',row.lastMediaAt);
-          await deliverBurst(row,Buffer.from(first.value),lastMediaAt);
-          if(recovering&&!row.controller.signal.aborted&&row.viewers.size){
-            counters.reconnectRecovered++;reopening=false;
-            event(row,'recovered');
-          }
-          everDelivered=true;
+          await queueMedia(first.value);
           while(!row.controller.signal.aborted){
             const part=await nextChunk(reader,readIdleTimeoutMs,attemptController,stopAttempt);
             if(part.done){
@@ -610,7 +623,7 @@ export function createLiveFanout({
             }
             if(part.value?.length){
               lastMediaAt=clock();
-              await deliverBurst(row,Buffer.from(part.value),lastMediaAt);
+              await queueMedia(part.value);
               if(lastMediaAt-firstMediaAt>=8000)cooldowns.delete(row.key);
             }
           }
