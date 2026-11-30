@@ -1566,3 +1566,23 @@ test('V5.1 queue tuning preserves default and rejects unsafe values',()=>{
   const broker=createRelayBroker({runtimeLeaseEnv:{BLOFY_RELAY_VIEWER_QUEUE_BYTES:'3145728'},sharedLiveEnabled:true});
   assert.equal(broker.stats().fanout.maxViewerQueueBytes,3145728);
 });
+
+
+test('V5.1 clean source EOF reports bounded byte/framing evidence without source metadata',{timeout:6000},async()=>{
+ let calls=0,writer;
+ await service(async(base,fanout)=>{
+  const response=await fetch(base+'/live');const reader=response.body.getReader();
+  assert.equal((await reader.read()).done,false);
+  writer.close();
+  const deadline=Date.now()+3000;
+  while(!fanout.stats().channels[0]?.lastUpstreamEnd){
+   assert.ok(Date.now()<deadline);await new Promise(r=>setTimeout(r,10));
+  }
+  const evidence=fanout.stats().channels[0].lastUpstreamEnd;
+  assert.deepEqual(evidence,{reason:'fanout_upstream_ended',status:200,framing:'content_length',declaredBytes:packet.length,receivedBytes:packet.length,redirectHops:0,lengthMatched:true});
+  assert.doesNotMatch(JSON.stringify(evidence),/licensed\.example|secret-header/);
+  await reader.cancel();
+ },{reconnectOnUpstreamEnd:true,fetchImpl:async()=>{
+  calls++;return new Response(new ReadableStream({start(c){if(calls===1)writer=c;c.enqueue(packet)}}),{headers:{'content-length':String(packet.length),'x-private-test':'secret-header'}});
+ }});
+});
