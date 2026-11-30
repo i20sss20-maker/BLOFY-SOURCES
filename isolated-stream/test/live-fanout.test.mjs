@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import {once,EventEmitter} from 'node:events';
 import {createRelayBroker,relayViewerQueueLimit} from '../src/relay-broker.mjs';
-import {createLiveFanout,relayRetryDelayMs,relayViewerPaceDeadline,relayFlapDelayMs,alignedTsBootstrap} from '../src/live-fanout.mjs';
+import {createLiveFanout,relayRetryDelayMs,relayViewerPaceDeadline,relayFlapDelayMs,alignedTsBootstrap,keyframeBootstrapSuffix} from '../src/live-fanout.mjs';
 
 test('concurrent feed retries are staggered and remain bounded',()=>{
   assert.equal(relayRetryDelayMs(1,1,1),250);
@@ -1639,4 +1639,23 @@ test('V5.1 150 healthy simulated viewers across three licensed feeds survive iso
   assert.ok(Object.values(groups).flat().every(v=>v.writes===2&&!v.destroyed&&!v.writableEnded));
   assert.equal(stats.totalViewerLimitRejections,0);
  }finally{broker.close()}
+});
+
+
+test('V5.1 bootstrap prefers most recent PAT and video random-access hint, preserves exact live tail',()=>{
+ const pat=()=>{const b=Buffer.alloc(188,0xff);b[0]=0x47;b[1]=0x40;b[2]=0;b[3]=0x10;b[4]=0;
+  b[5]=0;b[6]=0xb0;b[7]=13;b[8]=0;b[9]=1;b[10]=0xc1;b[11]=0;b[12]=0;return b};
+ const pes=(id=0xe0,random=true)=>{const b=Buffer.alloc(188,0x55);b[0]=0x47;b[1]=0x41;b[2]=0;b[3]=0x30;b[4]=1;b[5]=random?0x40:0;
+  b[6]=0;b[7]=0;b[8]=1;b[9]=id;return b};
+ const tail=Buffer.from([0x47,0x01,0x00]);
+ const first=Buffer.concat([pes(),pat(),pes(),pes(0xc0)]);
+ const latest=Buffer.concat([pat(),pes(),pes(0xe0,false),tail]);
+ const whole=Buffer.concat([first,latest]);
+ const selected=keyframeBootstrapSuffix(whole);
+ assert.equal(selected.selected,true);assert.deepEqual(selected.bytes,latest);
+ for(const data of [Buffer.concat([pes(),pes()]),Buffer.concat([pat(),pes(0xc0)]),Buffer.concat([pat(),pes(0xe0,false)])]){
+  const fallback=keyframeBootstrapSuffix(data);assert.equal(fallback.selected,false);assert.deepEqual(fallback.bytes,data);
+ }
+ const malformed=Buffer.from(whole);malformed[188]=0;
+ assert.equal(keyframeBootstrapSuffix(malformed).selected,false);
 });
