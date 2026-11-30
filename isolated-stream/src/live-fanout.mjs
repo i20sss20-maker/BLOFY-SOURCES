@@ -368,7 +368,10 @@ export function createLiveFanout({
     }
     // Aggregate-only bandwidth accounting: counts upstream bytes once,
     // outbound bytes as queued writes (not verified network delivery).
-    rememberRecent(row,chunk,receivedAt);
+    // Asynchronous remux output can contain delayed bytes from the retired
+    // source session. Do not cache it as a fresh bootstrap for new viewers.
+    // Existing viewers continue receiving the ordered remux output.
+    if(!row.remux)rememberRecent(row,chunk,receivedAt);
     let queued=0;
     for(const viewer of [...row.viewers]){
       if(viewer.destroyed||viewer.writableEnded){row.viewers.delete(viewer);continue;}
