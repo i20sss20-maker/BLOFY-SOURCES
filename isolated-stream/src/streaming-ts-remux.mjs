@@ -5,8 +5,11 @@
 import {spawn} from 'node:child_process';
 
 export function createStreamingTsRemux(){
- const child=spawn('ffmpeg',['-hide_banner','-loglevel','warning','-probesize','65536',
-   '-analyzeduration','500000','-dts_delta_threshold','0.5','-fflags','+genpts',
+ // Real-source canary exposed intermittent codec discovery failures at
+ // 64 KiB/0.5 s. Allow a bounded longer initial probe; the independent
+ // fanout output watchdog still applies. Startup latency requires validation.
+ const child=spawn('ffmpeg',['-hide_banner','-loglevel','warning','-probesize','4194304',
+   '-analyzeduration','5000000','-dts_delta_threshold','0.5','-fflags','+genpts',
    // Preserve all audio tracks (including alternate commentators) in the
    // single-program video canary. Multiprogram/subtitle/data compatibility
    // must be verified separately before any production integration.
