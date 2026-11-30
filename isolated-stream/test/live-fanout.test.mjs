@@ -1706,3 +1706,41 @@ test('V5.1 experimental remux requires bounded feeds and explicit discontinuity 
  assert.throws(()=>createLiveFanout({experimentalRemuxFactory:factory}),/fanout_experimental_remux_invalid/);
  assert.throws(()=>createLiveFanout({maxFeeds:5,reconnectDiscontinuity:true,experimentalRemuxFactory:factory}),/fanout_experimental_remux_invalid/);
 });
+
+
+test('V5.1 experimental remux stalls are bounded even when worker accepts every write',{timeout:6000},async()=>{
+ let now=1000,writes=0,stops=0,upstreamCalls=0;
+ const chunk=Buffer.alloc(188*350,0x55);
+ for(let p=0;p<chunk.length;p+=188){chunk[p]=0x47;chunk[p+1]=0;chunk[p+2]=0x64;chunk[p+3]=0x10|((p/188)&15);}
+ const broker=createLiveFanout({
+  clock:()=>now,maxFeeds:1,reconnectOnUpstreamEnd:true,reconnectDiscontinuity:true,
+  lookup:async()=>[{address:'8.8.8.8',family:4}],
+  acquireIngressHold:async()=>({ok:true,close:async()=>true}),
+  experimentalRemuxFactory:()=>{
+   const output=new PassThrough();let stopped=false;
+   return {output,async write(){writes++;now+=2000;},
+    async stop(){if(!stopped){stopped=true;stops++;output.destroy();}}};
+  },
+  fetchImpl:async()=>{upstreamCalls++;return new Response(new ReadableStream({
+   start(c){for(let i=0;i<12;i++)c.enqueue(chunk);}
+  }),{headers:{'content-type':'video/mp2t'}});}
+ });
+ const viewer=new EventEmitter();
+ Object.assign(viewer,{headersSent:false,destroyed:false,writableEnded:false,writableLength:0,
+  writeHead(){this.headersSent=true;},write(){return true;},
+  end(){this.writableEnded=true;this.emit('close');},
+  destroy(){this.destroyed=true;this.emit('close');}});
+ try{
+  await broker.handle({method:'GET'},viewer,SOURCE);
+  const deadline=Date.now()+3000;
+  while(broker.stats().activeFeeds&&Date.now()<deadline)await new Promise(r=>setTimeout(r,10));
+  const stats=broker.stats();
+  assert.equal(stats.experimentalRemuxOutputStalls,1);
+  assert.equal(stats.experimentalRemuxFailures,1);
+  assert.equal(stats.experimentalRemuxOutputBytes,0);
+  assert.equal(stats.activeFeeds,0);
+  assert.equal(upstreamCalls,1);
+  assert.equal(stops,1);
+  assert.ok(writes>=7&&writes<24);
+ }finally{broker.close();}
+});
