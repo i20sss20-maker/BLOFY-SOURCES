@@ -6,6 +6,7 @@ import {setTimeout as sleep,setImmediate as yieldIo} from 'node:timers/promises'
 import {assertPublicMediaUrl} from './relay-guard.mjs';
 import {createTsAudioInspector} from './ts-audio-inspector.mjs';
 import {createTsClockProbe} from './ts-clock-probe.mjs';
+import {createTsReplayProbe} from './ts-replay-probe.mjs';
 import {createTsReconnectDiscontinuity} from './ts-reconnect-discontinuity.mjs';
 import {createRelayIngressHold} from './engine-ingress-hold.mjs';
 
@@ -41,7 +42,7 @@ export function createLiveFanout({
   providerCooldownMs=2000,maxProviderCooldownMs=30000,
   reconnectOnUpstreamEnd=false,maxReconnectAttempts=3,
   initialTransientRetries=0,redirectSourceOrigin='',onEvent=()=>{},
-  lateJoinReplayBytes=256*1024,lateJoinReplayAgeMs=3000,reconnectDiscontinuity=false,
+  lateJoinReplayBytes=256*1024,lateJoinReplayAgeMs=3000,reconnectDiscontinuity=false,replayEvidence=false,
   maxViewerQueueBytes=2*1024*1024,acquireIngressHold=createRelayIngressHold()
 }={}){
   if(!Number.isInteger(maxFeeds)||maxFeeds<1||maxFeeds>64||
@@ -123,6 +124,7 @@ export function createLiveFanout({
       item.viewerPaceWaitMs=Math.round(row.viewerPaceWaitMs||0);
       item.maxLocalDeliveryDelayMs=row.maxLocalDeliveryDelayMs||0;
       const p=row.clockProbe?.summary();
+      if(row.replayProbe)item.replayEvidence=row.replayProbe.summary();
       if(p)item.transportClock={samples:p.samples,boundarySamples:p.boundarySamples,
         backwardAcross:p.backwardAcross,forwardAcross:p.forwardAcross,
         backwardWithin:p.backwardWithin,forwardWithin:p.forwardWithin,
@@ -345,6 +347,7 @@ export function createLiveFanout({
     counters.sourceBytesReceived+=chunk.length;
     // Observe the original source clock, before optional discontinuity signalling.
     if(row.clockProbe){try{row.clockProbe.push(chunk)}catch{row.clockProbe=null}}
+    if(row.replayProbe){try{row.replayProbe.push(chunk)}catch{row.replayProbe=null}}
     if(row.discontinuity){
       const before=row.discontinuity.summary();
       chunk=row.discontinuity.push(chunk);
@@ -535,6 +538,7 @@ export function createLiveFanout({
           counters.upstreamSessionsOpened++;
           row.sourceStarts++;
           row.clockProbe?.beginSession();
+          row.replayProbe?.beginSession();
           if(reconnectDiscontinuity===true)row.discontinuity=createTsReconnectDiscontinuity({mark:everDelivered});
           // Every accepted upstream session may have a different MPEG-TS
           // program/codec after a permitted reconnect. Evidence is scoped
@@ -545,10 +549,8 @@ export function createLiveFanout({
           // Never replay bytes from a previous provider session into a new
           // TS program/codec after reconnect.
           row.recentChunks=[];row.recentBytes=0;
-          if(reopening){
-            counters.reconnectRecovered++;reopening=false;
-            event(row,'recovered');
-          }else if(row.sourceStarts===1)event(row,'connected');
+          const recovering=reopening;
+          if(row.sourceStarts===1)event(row,'connected');
           // Viewers retain their HTTP response during a permitted sequential
           // upstream reconnect, preventing an automatic full-screen exit.
           row.state='ready';
@@ -565,6 +567,10 @@ export function createLiveFanout({
           if(!everDelivered)recordLatency('startup',row.admittedAt);
           else if(row.lastMediaAt!==null)recordLatency('recovery',row.lastMediaAt);
           await deliverBurst(row,Buffer.from(first.value),lastMediaAt);
+          if(recovering&&!row.controller.signal.aborted&&row.viewers.size){
+            counters.reconnectRecovered++;reopening=false;
+            event(row,'recovered');
+          }
           everDelivered=true;
           while(!row.controller.signal.aborted){
             const part=await nextChunk(reader,readIdleTimeoutMs,attemptController,stopAttempt);
@@ -818,7 +824,7 @@ export function createLiveFanout({
         channelNumber:++feedSequence,reconnects:0,sourceStarts:0,lastMediaAt:null,
         state:'starting',idleTimer:null,startedAt:null,admittedAt:clock(),providerRetryAfterMs:0,
         trackInspector:createTsAudioInspector(),trackInspectedAt:null,
-        trackBudgetComplete:false,recentChunks:[],recentBytes:0,clockProbe:createTsClockProbe()};
+        trackBudgetComplete:false,recentChunks:[],recentBytes:0,clockProbe:createTsClockProbe(),replayProbe:replayEvidence===true?createTsReplayProbe():null};
       feeds.set(key,row);
     }
     if(row.idleTimer){clearTimeout(row.idleTimer);row.idleTimer=null;}
@@ -873,6 +879,7 @@ export function createLiveFanout({
       maxLocalDeliveryDelayMs:row.maxLocalDeliveryDelayMs||0,
       lastUpstreamReadAgeMs:row.lastUpstreamReadAt==null?null:Math.max(0,clock()-row.lastUpstreamReadAt),
       transportClock:row.clockProbe?.summary()??null,
+      replayEvidence:row.replayProbe?.summary()??null,
       lastMediaAgeMs:row.lastMediaAt===null?null:Math.max(0,clock()-row.lastMediaAt),
       activeForMs:row.startedAt===null?null:Math.max(0,clock()-row.startedAt),
       trackInspectedAt:row.trackInspectedAt,
