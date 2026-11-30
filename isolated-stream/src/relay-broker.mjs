@@ -151,6 +151,7 @@ export function createRelayBroker({
     initialTransientRetries:sharedLiveEnabled===true?1:0,
     reconnectDiscontinuity:runtimeLeaseEnv.BLOFY_RELAY_TS_DISCONTINUITY==='1',
     replayEvidence:runtimeLeaseEnv.BLOFY_RELAY_TS_REPLAY_EVIDENCE==='1',
+    adaptiveFlapPacing:runtimeLeaseEnv.BLOFY_RELAY_ADAPTIVE_FLAP_PACING==='1',
     onEvent:onSharedLiveEvent,acquireIngressHold:acquireTrackedHold});
   const enabled=typeof sharedToken==='string'&&sharedToken.length>=32;
   // Cross-origin media hops are OFF unless explicitly allowed by operator for
