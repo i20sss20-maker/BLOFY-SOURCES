@@ -7,6 +7,7 @@ import {pipeline} from 'node:stream/promises';
 import {vodResumePlan,resumableVodBody} from './vod-safe-resume.mjs';
 import {assertPublicMediaUrl} from './relay-guard.mjs';
 import {createLiveFanout} from './live-fanout.mjs';
+import {createStreamingTsRemux} from './streaming-ts-remux.mjs';
 import {createRelayIngressFence} from './engine-ingress-fence.mjs';
 import {createRelayIngressHold} from './engine-ingress-hold.mjs';
 import {createRelayRuntimeLease} from './relay-runtime-lease.mjs';
@@ -156,6 +157,10 @@ export function createRelayBroker({
   }
   const directControllers=new Set();
   const rejectDrain=res=>respond(res,503,{ok:false,code:'relay_draining'},{'retry-after':'3'});
+  const remuxCanary=runtimeLeaseEnv.BLOFY_RELAY_REMUX_CANARY==='1';
+  const remuxScope=runtimeLeaseEnv.BLOFY_RELAY_REMUX_CANARY_SCOPE;
+  if(remuxCanary&&(!sharedLiveEnabled||!UUID.test(String(remuxScope||''))||runtimeLeaseEnv.BLOFY_RELAY_TS_DISCONTINUITY!=='1'))
+    throw new Error('relay_remux_canary_config_invalid');
   const fanout=createLiveFanout({fetchImpl,lookup,firstByteTimeoutMs,maxFeeds:sharedLiveMaxFeeds,maxViewersPerFeed:sharedLiveMaxViewersPerFeed,maxTotalViewers:sharedLiveMaxTotalViewers,
     redirectSourceOrigin,reconnectOnUpstreamEnd:sharedLiveEnabled===true,
     maxViewerQueueBytes:relayViewerQueueLimit(runtimeLeaseEnv.BLOFY_RELAY_VIEWER_QUEUE_BYTES),
@@ -166,6 +171,8 @@ export function createRelayBroker({
     adaptiveFlapPacing:runtimeLeaseEnv.BLOFY_RELAY_ADAPTIVE_FLAP_PACING==='1',
     smartBootstrap:runtimeLeaseEnv.BLOFY_RELAY_SMART_BOOTSTRAP==='1',
     keyframeBootstrap:runtimeLeaseEnv.BLOFY_RELAY_KEYFRAME_BOOTSTRAP==='1',
+    experimentalRemuxFactory:remuxCanary?createStreamingTsRemux:null,
+    experimentalRemuxSourceScope:remuxCanary?remuxScope:null,
     onEvent:onSharedLiveEvent,acquireIngressHold:acquireTrackedHold});
   const enabled=typeof sharedToken==='string'&&sharedToken.length>=32;
   // Cross-origin media hops are OFF unless explicitly allowed by operator for
