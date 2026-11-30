@@ -1,5 +1,6 @@
 // Real FFmpeg-generated fixtures only. No provider connections or customer data.
-import {execFileSync,spawn} from 'node:child_process';
+import {execFileSync} from 'node:child_process';
+import {createStreamingTsRemux} from '../src/streaming-ts-remux.mjs';
 import {mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -195,33 +196,26 @@ async function streamingRemuxLab(a,b){
  const target=join(dir,'streaming-remux.ts'),parts=[];
  const marker=createTsReconnectDiscontinuity({mark:true});
  const second=marker.push(b.bytes);marker.finish();
- const child=spawn('ffmpeg',['-hide_banner','-loglevel','warning','-probesize','65536',
-   '-analyzeduration','500000','-dts_delta_threshold','0.5','-fflags','+genpts',
-   '-f','mpegts','-i','pipe:0','-map','0:v:0','-map','0:a:0','-c','copy',
-   '-muxdelay','0','-f','mpegts','pipe:1'],{stdio:['pipe','pipe','pipe']});
- let total=0,stderrBytes=0,overflow=false;
- const completed=new Promise((resolve,reject)=>{
-   child.once('error',reject);child.once('close',(code,signal)=>resolve({code,signal}));
- });
- completed.catch(()=>{});
- child.stdout.on('data',chunk=>{
+ const worker=createStreamingTsRemux();
+ let total=0,overflow=false;
+ worker.output.on('data',chunk=>{
    total+=chunk.length;
-   if(total>8*1024*1024){overflow=true;child.kill('SIGKILL');return;}
+   if(total>8*1024*1024){overflow=true;void worker.stop();return;}
    parts.push(chunk);
  });
- child.stderr.on('data',chunk=>{stderrBytes+=chunk.length;});
- child.stdin.on('error',()=>{});
- const write=buf=>new Promise((resolve,reject)=>child.stdin.write(buf,e=>e?reject(e):resolve()));
- const timer=setTimeout(()=>child.kill('SIGKILL'),15000);
+ const write=async bytes=>{
+   for(let i=0;i<bytes.length;i+=65536)await worker.write(bytes.subarray(i,i+65536));
+ };
+ const timer=setTimeout(()=>void worker.stop(),15000);
  try{
    await write(a.bytes);
    const deadline=Date.now()+5000;
    while(total<188*10&&Date.now()<deadline)await new Promise(r=>setTimeout(r,10));
    assert.ok(total>=188*10,'the remuxer must emit TS before closing its input');
    const beforeBoundaryBytes=total;
-   await write(second);child.stdin.end();
-   const {code}=await completed;
-   assert.equal(code,0);assert.equal(overflow,false);
+   await write(second);worker.end();
+   const {code,stderrBytes,spawnFailed}=await worker.completed;
+   assert.equal(spawnFailed,false);assert.equal(code,0);assert.equal(overflow,false);
    writeFileSync(target,Buffer.concat(parts));
    const v=timelinePackets(target,'v:0'),audio=timelinePackets(target,'a:0');
    assert.equal(regressions(v),0);assert.equal(regressions(audio),0);
@@ -235,8 +229,7 @@ async function streamingRemuxLab(a,b){
      audioDtsRegressions:regressions(audio),decodedFrames:hashes.length,stderrBytes,
      transcoded:false,productionIntegrated:false,realTimePresentationVerified:false}));
  }finally{
-   clearTimeout(timer);if(child.exitCode===null&&child.signalCode===null)child.kill('SIGKILL');
-   await completed.catch(()=>{});
+   clearTimeout(timer);await worker.stop();
  }
 }
 try{
