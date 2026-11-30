@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import {once,EventEmitter} from 'node:events';
-import {createLiveFanout,relayRetryDelayMs,relayViewerPaceDeadline} from '../src/live-fanout.mjs';
+import {createLiveFanout,relayRetryDelayMs,relayViewerPaceDeadline,relayFlapDelayMs,alignedTsBootstrap} from '../src/live-fanout.mjs';
 
 test('concurrent feed retries are staggered and remain bounded',()=>{
   assert.equal(relayRetryDelayMs(1,1,1),250);
@@ -1500,4 +1500,54 @@ test('repeated upstream bursts cannot accumulate pacing delay for one slow viewe
     assert.equal(stats.viewerPaceBudgetExhausted,1);
     assert.ok(stats.viewerPaceWaitMs<2400,'both bursts share the pacing budget');
   }finally{broker.close()}
+});
+
+test('V5 flap pacing preserves fast initial recovery and bounds repeated EOF backoff',()=>{
+  assert.equal(relayFlapDelayMs(100,0),100);
+  assert.equal(relayFlapDelayMs(100,2),100);
+  assert.equal(relayFlapDelayMs(100,3),500);
+  assert.equal(relayFlapDelayMs(100,4),1000);
+  assert.equal(relayFlapDelayMs(100,5),2000);
+  assert.equal(relayFlapDelayMs(900,3),900);
+  for(let i=0;i<20;i++)assert.ok(relayFlapDelayMs(100,i)<=2000);
+});
+
+test('V5 Smart Buffer trims only unaligned bootstrap prefix and preserves tail',()=>{
+  const make=(i)=>{const b=Buffer.alloc(188,i);b[0]=0x47;b[1]=1;b[2]=0;b[3]=0x10|(i&15);return b};
+  const good=Buffer.concat([make(1),make(2),make(3),make(4).subarray(0,51)]);
+  const bytes=Buffer.concat([Buffer.alloc(31,0x55),good]);
+  assert.deepEqual(alignedTsBootstrap([bytes.subarray(0,177),bytes.subarray(177,300),bytes.subarray(300)]),good);
+  assert.equal(alignedTsBootstrap([Buffer.alloc(1000,0x11)]).length,0);
+  assert.equal(alignedTsBootstrap([make(1),make(2)]).length,0);
+  // No alignment when every possible header has invalid adaptation control.
+  const invalid=Buffer.alloc(188*4);for(let i=0;i<invalid.length;i+=188)invalid[i]=0x47;
+  assert.equal(alignedTsBootstrap([invalid]).length,0);
+  assert.deepEqual(alignedTsBootstrap([good]),good);
+});
+
+test('V5 recovery counter waits for actual queued TS rather than a split first packet',{timeout:8000},async()=>{
+  let first,second,calls=0;
+  const make=()=>{const b=Buffer.alloc(188,0x55);b[0]=0x47;b[1]=1;b[2]=0;b[3]=0x10;return b;};
+  const bytes=Buffer.concat([make(),make(),make()]);
+  const waitFor=async fn=>{
+    const until=Date.now()+3000;
+    while(!fn()){assert.ok(Date.now()<until,'timed out');await new Promise(r=>setTimeout(r,10));}
+  };
+  await service(async(base,fanout)=>{
+    const response=await fetch(base+'/live'),reader=response.body.getReader();
+    try{
+      let size=0;while(size<bytes.length){const r=await reader.read();assert.equal(r.done,false);size+=r.value.length;}
+      first.close();
+      await waitFor(()=>!!second&&fanout.stats().channels[0]?.sourceStarts===2);
+      await new Promise(r=>setTimeout(r,50));
+      assert.equal(fanout.stats().reconnectRecovered,0);
+      second.enqueue(bytes.subarray(50));
+      await waitFor(()=>fanout.stats().reconnectRecovered===1);
+      assert.equal(calls,2);
+    }finally{await reader.cancel();}
+  },{reconnectOnUpstreamEnd:true,reconnectDiscontinuity:true,fetchImpl:async()=>{
+    calls++;return new Response(new ReadableStream({start(c){
+      if(calls===1){first=c;c.enqueue(bytes)}else{second=c;c.enqueue(bytes.subarray(0,50))}
+    }}));
+  }});
 });

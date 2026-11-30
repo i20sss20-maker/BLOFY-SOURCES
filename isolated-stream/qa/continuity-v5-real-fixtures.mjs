@@ -1,0 +1,140 @@
+// Real FFmpeg-generated fixtures only. No provider connections or customer data.
+import {execFileSync} from 'node:child_process';
+import {mkdtempSync,readFileSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {createServer} from 'node:http';
+import {once} from 'node:events';
+import {createLiveFanout} from '../src/live-fanout.mjs';
+import assert from 'node:assert/strict';
+import {createTsClockProbe} from '../src/ts-clock-probe.mjs';
+import {createTsReplayProbe} from '../src/ts-replay-probe.mjs';
+import {createTsReconnectDiscontinuity} from '../src/ts-reconnect-discontinuity.mjs';
+const dir=mkdtempSync(join(tmpdir(),'blofy-v5-'));
+const cmd=(name,args)=>execFileSync(name,args,{timeout:30000,maxBuffer:8*1024*1024,stdio:['ignore','pipe','pipe']});
+function fixture(name,filter){
+  const path=join(dir,name+'.ts');
+  cmd('ffmpeg',['-hide_banner','-loglevel','error','-y','-f','lavfi','-i',
+    'testsrc2=size=320x180:rate=25','-f','lavfi','-i','sine=frequency=440:sample_rate=48000',
+    '-t','4','-vf',filter,'-c:v','libx264','-threads','1','-preset','ultrafast','-g','25','-bf','0',
+    '-b:v','300k','-maxrate','300k','-bufsize','300k','-c:a','aac','-b:a','64k',
+    '-muxrate','550k','-f','mpegts',path]);
+  // Validate actual decoded frames and audio, not only sync bytes.
+  const hashes=cmd('ffmpeg',['-v','error','-i',path,'-map','0:v:0','-f','framemd5','-']).toString()
+    .split('\n').filter(l=>/^\s*\d+,/.test(l)).map(l=>l.split(',').at(-1).trim());
+  assert.equal(hashes.length,100);
+  cmd('ffmpeg',['-v','error','-xerror','-i',path,'-map','0:a:0','-f','null','-']);
+  return {bytes:readFileSync(path),hashes};
+}
+function feed(probe,b){probe.beginSession();for(let i=0;i<b.length;i+=7919)probe.push(b.subarray(i,i+7919));}
+function check(a,b,expectReplay){
+  const clock=createTsClockProbe(),replay=createTsReplayProbe();
+  for(const f of [a,b]){feed(clock,f.bytes);feed(replay,f.bytes);}
+  const c=clock.summary(),r=replay.summary();
+  assert.ok(c.boundarySamples>=1);
+  assert.ok(c.backwardAcross>=1,'independent MPEG-TS clock reset must be observed');
+  assert.equal(c.backwardWithin,0);
+  assert.ok(r.comparedWindows>0,'video payload overlap probe needs actual windows');
+  if(expectReplay){
+    assert.deepEqual(a.hashes,b.hashes);
+    assert.ok(r.matchedWindows>0,'exact replay must be observed');
+  }else{
+    assert.notDeepEqual(a.hashes,b.hashes);
+    assert.equal(r.matchedWindows,0,'clock reset alone must not be called video replay');
+  }
+  // Existing output discontinuity adapter must retain all source elementary
+  // payload bytes; it does not guarantee decoded timeline continuity.
+  const marker=createTsReconnectDiscontinuity({mark:true});
+  const out=[];for(let i=0;i<b.bytes.length;i+=7919)out.push(marker.push(b.bytes.subarray(i,i+7919)));
+  marker.finish();
+  const transformed=Buffer.concat(out);
+  const payloads=data=>{
+    const result=[];
+    for(let i=0;i+188<=data.length;i+=188){
+      const p=data.subarray(i,i+188),control=(p[3]>>4)&3;
+      if(control&1)result.push(p.subarray(4+((control&2)?1+p[4]:0)));
+    }
+    return Buffer.concat(result);
+  };
+  assert.deepEqual(payloads(transformed),payloads(b.bytes));
+  assert.equal(marker.summary().discardedPartialBytes,0);
+  console.log(JSON.stringify({case:expectReplay?'exact_replay_with_reset':'different_video_with_reset',
+    decodedFramesPerSession:a.hashes.length,clockBoundarySamples:c.boundarySamples,
+    clockBackwardAcross:c.backwardAcross,payloadOverlapWindows:r.matchedWindows,
+    outputPayloadPreserved:true,decodedContinuityAcrossBoundaryVerified:false}));
+}
+// End-to-end test of the actual fanout, not only its individual helpers.
+// Upstream is an injected, entirely synthetic Response. One licensed source,
+// two local viewers, forced EOF, and a second session with new video.
+async function relayCheck(a,b){
+  let opens=0,active=0,peakActive=0;
+  let firstController,secondController;
+  let releaseFirst,releaseSecond;
+  const firstGate=new Promise(r=>releaseFirst=r),secondGate=new Promise(r=>releaseSecond=r);
+  const relay=createLiveFanout({
+    lookup:async()=>[{address:'8.8.8.8',family:4}],
+    fetchImpl:async()=>{
+      const n=++opens;active++;peakActive=Math.max(peakActive,active);
+      assert.ok(n<=2,'unexpected third upstream request');
+      let finished=false;
+      const finish=()=>{if(!finished){finished=true;active--;}};
+      return new Response(new ReadableStream({
+        start(controller){
+          if(n===1)firstController=controller;else secondController=controller;
+          const gate=n===1?firstGate:secondGate,bytes=n===1?a.bytes:b.bytes;
+          void gate.then(()=>{
+            if(finished)return;
+            for(let i=0;i<bytes.length;i+=7919)controller.enqueue(bytes.subarray(i,i+7919));
+            if(n===1){finish();controller.close();}
+          });
+        },
+        cancel(){finish();}
+      }),{headers:{'Content-Type':'video/mp2t'}});
+    },
+    acquireIngressHold:async()=>({ok:true,close:async()=>true}),
+    maxFeeds:1,maxViewersPerFeed:2,maxTotalViewers:2,
+    reconnectOnUpstreamEnd:true,reconnectDiscontinuity:true,replayEvidence:true,
+    adaptiveFlapPacing:true,smartBootstrap:true
+  });
+  const srv=createServer((req,res)=>{void relay.handle(req,res,'https://fixture.example/live/1.ts',{licensedSourceId:'fixture',providerMaxConcurrentFeeds:1});});
+  srv.listen(0,'127.0.0.1');await once(srv,'listening');
+  const addr=srv.address(),url='http://127.0.0.1:'+addr.port+'/live';
+  const abort=new AbortController(),timer=setTimeout(()=>abort.abort(),15000);
+  const waitFor=async fn=>{
+    const until=Date.now()+5000;
+    while(!fn()){if(Date.now()>until)throw Error('relay fixture wait timed out');await new Promise(r=>setTimeout(r,10));}
+  };
+  try{
+    const pa=fetch(url,{signal:abort.signal}),pb=fetch(url,{signal:abort.signal});
+    await waitFor(()=>relay.stats().viewers===2&&!!firstController);
+    releaseFirst();
+    const responses=await Promise.all([pa,pb]);
+    assert.ok(responses.every(r=>r.status===200));
+    await waitFor(()=>!!secondController);
+    releaseSecond();
+    const marker=createTsReconnectDiscontinuity({mark:true});
+    const chunks=[];
+    for(let i=0;i<b.bytes.length;i+=7919)chunks.push(marker.push(b.bytes.subarray(i,i+7919)));
+    marker.finish();
+    const expected=Buffer.concat([a.bytes,...chunks]);
+    const readers=responses.map(r=>r.body.getReader());
+    const readExactly=async reader=>{
+      const parts=[];let size=0;
+      while(size<expected.length){const {done,value}=await reader.read();assert.equal(done,false);parts.push(Buffer.from(value));size+=value.length;}
+      return Buffer.concat(parts);
+    };
+    const received=await Promise.all(readers.map(readExactly));
+    for(const bytes of received)assert.deepEqual(bytes,expected);
+    const stats=relay.stats();
+    assert.equal(opens,2);assert.equal(peakActive,1);
+    assert.equal(stats.channels[0].transportClock.backwardAcross,1);
+    assert.equal(stats.channels[0].replayEvidence.matchedWindows,0);
+    console.log(JSON.stringify({case:'actual_fanout_two_viewers_clean_eof',viewers:2,upstreamSessions:opens,peakActiveUpstream:peakActive,exactOutputVerified:true,clockBackwardAcross:stats.channels[0].transportClock.backwardAcross,payloadOverlapWindows:stats.channels[0].replayEvidence.matchedWindows,decodedContinuityAcrossBoundaryVerified:false}));
+    await Promise.all(readers.map(r=>r.cancel().catch(()=>{})));
+  }finally{clearTimeout(timer);abort.abort();relay.close();srv.closeAllConnections();await new Promise(r=>srv.close(r));}
+}
+try{
+  const a=fixture('original','null'),b=fixture('different','negate');
+  check(a,a,true);check(a,b,false);
+  await relayCheck(a,b);
+}finally{rmSync(dir,{recursive:true,force:true});}
