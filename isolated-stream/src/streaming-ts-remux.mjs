@@ -1,0 +1,49 @@
+// Experimental, per-feed TS remux worker. No provider access, URLs, disk
+// cache, transcoding or customer metadata. Caller must own admission,
+// sequential source release, output backpressure and lifecycle. Not wired
+// into production fanout: the production image does not ship FFmpeg.
+import {spawn} from 'node:child_process';
+
+export function createStreamingTsRemux(){
+ const child=spawn('ffmpeg',['-hide_banner','-loglevel','warning','-probesize','65536',
+   '-analyzeduration','500000','-dts_delta_threshold','0.5','-fflags','+genpts',
+   '-f','mpegts','-i','pipe:0','-map','0:v:0','-map','0:a:0','-c','copy',
+   '-muxdelay','0','-f','mpegts','pipe:1'],{stdio:['pipe','pipe','pipe']});
+ let stderrBytes=0,writing=false,ended=false,stopped=false,closed=false;
+ let spawnFailed=false;
+ // Never retain or expose stderr text. FFmpeg diagnostics can contain data
+ // derived from the incoming media. Drain it to avoid subprocess blocking.
+ child.stderr.on('data',chunk=>{stderrBytes=Math.min(Number.MAX_SAFE_INTEGER,stderrBytes+chunk.length);});
+ child.stdin.on('error',()=>{});
+ child.stdout.on('error',()=>{});
+ const completed=new Promise(resolve=>{
+   child.once('error',()=>{spawnFailed=true;});
+   child.once('close',(code,signal)=>{
+    closed=true;resolve({code,signal,spawnFailed,stderrBytes});
+   });
+ });
+ function write(chunk){
+   if(ended||stopped||closed||writing)return Promise.reject(Error('remux_not_writable'));
+   if(!Buffer.isBuffer(chunk)||chunk.length>1024*1024)return Promise.reject(Error('remux_invalid_chunk'));
+   if(!chunk.length)return Promise.resolve();
+   writing=true;
+   return new Promise((resolve,reject)=>{
+    try{
+      child.stdin.write(chunk,error=>{
+       writing=false;if(error)reject(Error('remux_write_failed'));else resolve();
+      });
+    }catch{writing=false;reject(Error('remux_write_failed'));}
+   });
+ }
+ function end(){
+   if(writing)throw Error('remux_write_pending');
+   if(!ended&&!stopped&&!closed){ended=true;child.stdin.end();}
+ }
+ function stop(){
+   if(!stopped&&!closed){stopped=true;child.kill('SIGKILL');}
+   return completed;
+ }
+ // Consumer MUST drain output continuously; native pipe backpressure is
+ // deliberate. Do not await writes without a bounded output consumer.
+ return {output:child.stdout,write,end,stop,completed};
+}
