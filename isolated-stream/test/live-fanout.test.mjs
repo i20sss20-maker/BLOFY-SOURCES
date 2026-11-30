@@ -1586,3 +1586,57 @@ test('V5.1 clean source EOF reports bounded byte/framing evidence without source
   calls++;return new Response(new ReadableStream({start(c){if(calls===1)writer=c;c.enqueue(packet)}}),{headers:{'content-length':String(packet.length),'x-private-test':'secret-header'}});
  }});
 });
+
+
+test('V5.1 150 healthy simulated viewers across three licensed feeds survive isolated EOF and a slow peer',{timeout:12000},async()=>{
+ const writers={},starts={a:0,b:0,c:0},active={a:0,b:0,c:0},peak={a:0,b:0,c:0};
+ const scopes={a:'550e8400-e29b-41d4-a716-446655440000',b:'550e8400-e29b-41d4-a716-446655440001',c:'550e8400-e29b-41d4-a716-446655440002'};
+ const broker=createLiveFanout({
+  maxFeeds:3,maxViewersPerFeed:64,maxTotalViewers:180,maxViewerQueueBytes:3145728,
+  reconnectOnUpstreamEnd:true,adaptiveFlapPacing:true,smartBootstrap:true,
+  lookup:async()=>[{address:'8.8.8.8',family:4}],
+  acquireIngressHold:async()=>({ok:true,close:async()=>true}),
+  fetchImpl:async url=>{
+   const k=url.pathname.slice(-4,-3);starts[k]++;active[k]++;peak[k]=Math.max(peak[k],active[k]);
+   let done=false;const finish=()=>{if(!done){done=true;active[k]--;}};
+   return new Response(new ReadableStream({start(controller){writers[k]={controller,close(){finish();controller.close()}}},cancel(){finish()}}),{headers:{'content-type':'video/mp2t'}});
+  }
+ });
+ class Viewer extends EventEmitter{
+  headersSent=false;destroyed=false;writableEnded=false;lastMark=null;writes=0;
+  constructor(slow=false){super();this.slow=slow}
+  get writableLength(){return this.slow?3145728:0}
+  writeHead(status){assert.equal(status,200);this.headersSent=true}
+  write(bytes){this.writes++;this.lastMark=bytes[1];return !this.slow}
+  destroy(){this.destroyed=true;this.emit('close')}
+  end(){this.writableEnded=true;this.emit('close')}
+ }
+ const groups=Object.fromEntries(Object.keys(scopes).map(k=>[k,Array.from({length:50},()=>new Viewer())]));
+ const slow=new Viewer(true);
+ const until=async fn=>{const deadline=performance.now()+5000;while(!fn()&&performance.now()<deadline)await new Promise(r=>setTimeout(r,5));assert.ok(fn(),'bounded load progress')};
+ const attach=(k,v)=>broker.handle({method:'GET'},v,'https://licensed.example/live/account/'+k+'.ts',{licensedSourceId:scopes[k],providerMaxConcurrentFeeds:1});
+ const send=(k,mark)=>{const bytes=Buffer.from(packet);bytes[1]=mark;writers[k].controller.enqueue(bytes)};
+ try{
+  for(const k of Object.keys(groups))for(const v of groups[k])await attach(k,v);
+  await attach('a',slow);
+  await until(()=>Object.keys(writers).length===3);
+  assert.equal(broker.stats().viewers,151);
+  for(const k of Object.keys(groups))send(k,1);
+  await until(()=>slow.destroyed&&Object.values(groups).flat().every(v=>v.lastMark===1));
+  assert.equal(broker.stats().viewers,150);
+  const old=writers.a;old.close();
+  send('b',2);send('c',2);
+  await until(()=>groups.b.every(v=>v.lastMark===2)&&groups.c.every(v=>v.lastMark===2));
+  await until(()=>writers.a!==old);
+  send('a',2);
+  await until(()=>groups.a.every(v=>v.lastMark===2));
+  const stats=broker.stats();
+  assert.equal(stats.activeFeeds,3);assert.equal(stats.viewers,150);
+  assert.equal(stats.peakViewersOnOneFeed,51);
+  assert.equal(stats.slowViewerDisconnects,1);
+  assert.equal(stats.reconnectRecovered,1);
+  assert.deepEqual(starts,{a:2,b:1,c:1});assert.deepEqual(peak,{a:1,b:1,c:1});
+  assert.ok(Object.values(groups).flat().every(v=>v.writes===2&&!v.destroyed&&!v.writableEnded));
+  assert.equal(stats.totalViewerLimitRejections,0);
+ }finally{broker.close()}
+});
