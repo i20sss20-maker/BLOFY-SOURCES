@@ -65,7 +65,7 @@ export function createLiveFanout({
   providerCooldownMs=2000,maxProviderCooldownMs=30000,
   reconnectOnUpstreamEnd=false,maxReconnectAttempts=3,
   initialTransientRetries=0,redirectSourceOrigin='',onEvent=()=>{},
-  lateJoinReplayBytes=256*1024,lateJoinReplayAgeMs=3000,reconnectDiscontinuity=false,replayEvidence=false,adaptiveFlapPacing=false,smartBootstrap=false,
+  lateJoinReplayBytes=256*1024,lateJoinReplayAgeMs=3000,reconnectDiscontinuity=false,replayEvidence=false,adaptiveFlapPacing=false,smartBootstrap=false,outputClockEvidence=false,
   maxViewerQueueBytes=2*1024*1024,acquireIngressHold=createRelayIngressHold()
 }={}){
   if(!Number.isInteger(maxFeeds)||maxFeeds<1||maxFeeds>64||
@@ -148,6 +148,7 @@ export function createLiveFanout({
       item.maxLocalDeliveryDelayMs=row.maxLocalDeliveryDelayMs||0;
       const p=row.clockProbe?.summary();
       if(row.replayProbe)item.replayEvidence=row.replayProbe.summary();
+      if(row.outputClockProbe)item.outputTransportClock=row.outputClockProbe.summary();
       if(p)item.transportClock={samples:p.samples,boundarySamples:p.boundarySamples,
         backwardAcross:p.backwardAcross,forwardAcross:p.forwardAcross,
         backwardWithin:p.backwardWithin,forwardWithin:p.forwardWithin,
@@ -388,6 +389,9 @@ export function createLiveFanout({
       counters.reconnectDiscontinuityMarkedPids+=after.markedPids-before.markedPids;
       counters.reconnectDiscontinuityInsertedPackets+=after.insertedPackets-before.insertedPackets;
     }
+    // Probe the post-adapter transport separately from the raw source.
+    // This is not a decoded-video or client-delivery verification.
+    if(row.outputClockProbe){try{row.outputClockProbe.push(chunk)}catch{row.outputClockProbe=null}}
     const sliceBytes=128*1024;
     // Share one pacing budget across an entire upstream chunk. Previously
     // every slice could wait another two seconds, delaying the live reader.
@@ -572,6 +576,7 @@ export function createLiveFanout({
           counters.upstreamSessionsOpened++;
           row.sourceStarts++;
           row.clockProbe?.beginSession();
+          row.outputClockProbe?.beginSession();
           row.replayProbe?.beginSession();
           if(reconnectDiscontinuity===true)row.discontinuity=createTsReconnectDiscontinuity({mark:everDelivered});
           // Every accepted upstream session may have a different MPEG-TS
@@ -875,7 +880,7 @@ export function createLiveFanout({
         channelNumber:++feedSequence,reconnects:0,sourceStarts:0,lastMediaAt:null,
         state:'starting',idleTimer:null,startedAt:null,admittedAt:clock(),providerRetryAfterMs:0,
         trackInspector:createTsAudioInspector(),trackInspectedAt:null,
-        trackBudgetComplete:false,recentChunks:[],recentBytes:0,clockProbe:createTsClockProbe(),replayProbe:replayEvidence===true?createTsReplayProbe():null};
+        trackBudgetComplete:false,recentChunks:[],recentBytes:0,clockProbe:createTsClockProbe(),outputClockProbe:outputClockEvidence===true?createTsClockProbe():null,replayProbe:replayEvidence===true?createTsReplayProbe():null};
       feeds.set(key,row);
     }
     if(row.idleTimer){clearTimeout(row.idleTimer);row.idleTimer=null;}
@@ -930,6 +935,7 @@ export function createLiveFanout({
       maxLocalDeliveryDelayMs:row.maxLocalDeliveryDelayMs||0,
       lastUpstreamReadAgeMs:row.lastUpstreamReadAt==null?null:Math.max(0,clock()-row.lastUpstreamReadAt),
       transportClock:row.clockProbe?.summary()??null,
+      ...(row.outputClockProbe?{outputTransportClock:row.outputClockProbe.summary()}:{}),
       replayEvidence:row.replayProbe?.summary()??null,
       lastMediaAgeMs:row.lastMediaAt===null?null:Math.max(0,clock()-row.lastMediaAt),
       activeForMs:row.startedAt===null?null:Math.max(0,clock()-row.startedAt),
