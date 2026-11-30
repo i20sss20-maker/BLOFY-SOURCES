@@ -99,7 +99,7 @@ export function createLiveFanout({
   initialTransientRetries=0,redirectSourceOrigin='',onEvent=()=>{},
   lateJoinReplayBytes=256*1024,lateJoinReplayAgeMs=3000,reconnectDiscontinuity=false,replayEvidence=false,adaptiveFlapPacing=false,smartBootstrap=false,outputClockEvidence=false,keyframeBootstrap=false,
   maxViewerQueueBytes=2*1024*1024,acquireIngressHold=createRelayIngressHold(),
-  experimentalRemuxFactory=null
+  experimentalRemuxFactory=null,experimentalRemuxSourceScope=null
 }={}){
   if(!Number.isInteger(maxFeeds)||maxFeeds<1||maxFeeds>64||
      !Number.isInteger(maxViewersPerFeed)||maxViewersPerFeed<1||maxViewersPerFeed>512||
@@ -119,10 +119,17 @@ export function createLiveFanout({
        lateJoinReplayBytes>1024*1024||
      !Number.isInteger(lateJoinReplayAgeMs)||lateJoinReplayAgeMs<100||lateJoinReplayAgeMs>15000)
     throw new Error('fanout_capacity_invalid');
-  // Lab-only injection, with an explicit four-feed ceiling. No production
-  // broker or environment variable enables this path yet.
-  if(experimentalRemuxFactory!==null&&(typeof experimentalRemuxFactory!=='function'||maxFeeds>4||!reconnectDiscontinuity))
+  // Unscoped injection is lab-only. An explicitly scoped canary may keep
+  // the normal global feed limit, but has just one reserved worker slot.
+  const scopedRemux=experimentalRemuxSourceScope!==null;
+  if((scopedRemux&&(typeof experimentalRemuxSourceScope!=='string'||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(experimentalRemuxSourceScope)||
+      typeof experimentalRemuxFactory!=='function'))||
+     (experimentalRemuxFactory!==null&&(typeof experimentalRemuxFactory!=='function'||
+      (!scopedRemux&&maxFeeds>4)||!reconnectDiscontinuity)))
     throw new Error('fanout_experimental_remux_invalid');
+  const remuxScope=scopedRemux?experimentalRemuxSourceScope.toLowerCase():null;
+  let scopedWorkerReserved=false;
   let approvedRedirectOrigin='';
   try{
     const base=new URL(String(redirectSourceOrigin||''));
@@ -553,7 +560,7 @@ export function createLiveFanout({
   }
   async function pump(row){
     let everDelivered=false,everInputAccepted=false,failedAttempts=0,initialFailures=0;
-    let remuxTask=null,stopRemux=null;
+    let remuxTask=null,stopRemux=null,ownsScopedWorker=false;
     let reopening=false,shortEnds=0;
     const pendingReleases=[];
     let hold;
@@ -563,7 +570,20 @@ export function createLiveFanout({
         for(const viewer of row.viewers){if(!viewer.headersSent&&!viewer.destroyed&&!viewer.writableEnded){viewer.writeHead(503,{'retry-after':'3','cache-control':'no-store'});viewer.end('fanout_ingress_unavailable')}}
         return;
       }
-      if(experimentalRemuxFactory!==null){
+      if(experimentalRemuxFactory!==null&&(!scopedRemux||row.licensedSourceId===remuxScope)){
+        // Keep the reservation through process termination, even if the
+        // feed has already been removed from the active feed map.
+        if(row.controller.signal.aborted||!row.viewers.size)return;
+        if(scopedRemux&&scopedWorkerReserved){
+          for(const viewer of row.viewers){
+            if(!viewer.headersSent&&!viewer.destroyed&&!viewer.writableEnded){
+              viewer.writeHead(503,{'retry-after':'3','cache-control':'no-store'});
+              viewer.end('fanout_remux_canary_busy');
+            }
+          }
+          return;
+        }
+        if(scopedRemux){scopedWorkerReserved=true;ownsScopedWorker=true;}
         try{
           row.remux=experimentalRemuxFactory();
           row.remuxPendingBytes=0;row.remuxPendingSince=null;
@@ -853,6 +873,7 @@ export function createLiveFanout({
         await row.remux.stop();
         if(remuxTask)await remuxTask;
       }
+      if(ownsScopedWorker)scopedWorkerReserved=false;
       if(pendingReleases.length){
         // A resolved cancellation is the only condition that releases
         // a quarantined source. Do not open fresh source GETs after a
