@@ -34,6 +34,21 @@ export function relayFlapDelayMs(base,shortEnds){
   return Math.max(base,Math.min(2000,250*2**Math.min(3,shortEnds-2)));
 }
 
+// Only the new viewer's bounded bootstrap is trimmed. Preserve the exact
+// end of the cached stream, including a partial packet, so the next live
+// chunk continues at the right byte. Never touch the continuing viewers.
+export function alignedTsBootstrap(chunks){
+  const data=Buffer.concat(chunks);
+  const packet=188;
+  for(let p=0;p+2*packet<data.length;p++){
+    if(data[p]===0x47&&data[p+packet]===0x47&&data[p+2*packet]===0x47&&
+       ((data[p+3]>>4)&3)!==0&&((data[p+packet+3]>>4)&3)!==0&&
+       p+2*packet+3<data.length&&((data[p+2*packet+3]>>4)&3)!==0)
+      return data.subarray(p);
+  }
+  return Buffer.alloc(0);
+}
+
 export function relayViewerPaceDeadline(row,now){
   if(!Number.isFinite(row.viewerPaceWindowAt)||now<row.viewerPaceWindowAt||
      now-row.viewerPaceWindowAt>=10000){
@@ -50,7 +65,7 @@ export function createLiveFanout({
   providerCooldownMs=2000,maxProviderCooldownMs=30000,
   reconnectOnUpstreamEnd=false,maxReconnectAttempts=3,
   initialTransientRetries=0,redirectSourceOrigin='',onEvent=()=>{},
-  lateJoinReplayBytes=256*1024,lateJoinReplayAgeMs=3000,reconnectDiscontinuity=false,replayEvidence=false,adaptiveFlapPacing=false,
+  lateJoinReplayBytes=256*1024,lateJoinReplayAgeMs=3000,reconnectDiscontinuity=false,replayEvidence=false,adaptiveFlapPacing=false,smartBootstrap=false,
   maxViewerQueueBytes=2*1024*1024,acquireIngressHold=createRelayIngressHold()
 }={}){
   if(!Number.isInteger(maxFeeds)||maxFeeds<1||maxFeeds>64||
@@ -154,7 +169,7 @@ export function createLiveFanout({
     maxInputChunkBytes:0,maxQueuedAtSlowDisconnectBytes:0,
     initialRetries:0,reconnectRecovered:0,sourceOutages:0,
     lateJoinReplays:0,lateJoinReplayBytes:0,
-    viewerPaceWaits:0,viewerPaceWaitMs:0,maxViewerPaceWaitMs:0,viewerPaceBudgetExhausted:0,staleBootstrapChunksSkipped:0,reconnectDiscontinuityMarkedPids:0,reconnectDiscontinuityInsertedPackets:0,discardedPartialTsBytes:0,adaptiveFlapBackoffs:0};
+    viewerPaceWaits:0,viewerPaceWaitMs:0,maxViewerPaceWaitMs:0,viewerPaceBudgetExhausted:0,staleBootstrapChunksSkipped:0,reconnectDiscontinuityMarkedPids:0,reconnectDiscontinuityInsertedPackets:0,discardedPartialTsBytes:0,adaptiveFlapBackoffs:0,bootstrapAlignmentSkipped:0,bootstrapAlignmentTrimmedBytes:0};
   // Fixed allowlist of diagnostic categories. Never report upstream URL,
   // username/password, IP, ticket or exception message in public metrics.
   const failureReasons=Object.create(null);
@@ -257,7 +272,14 @@ export function createLiveFanout({
   function replayRecent(row,viewer){
     if(row.state!=='ready'||viewer.destroyed||viewer.writableEnded)return;
     pruneRecent(row,clock());
-    for(const {bytes:chunk} of row.recentChunks){
+    let chunks=row.recentChunks.map(item=>item.bytes);
+    if(smartBootstrap===true&&chunks.length){
+      const aligned=alignedTsBootstrap(chunks);
+      if(!aligned.length){counters.bootstrapAlignmentSkipped++;return;}
+      counters.bootstrapAlignmentTrimmedBytes+=row.recentBytes-aligned.length;
+      chunks=[aligned];
+    }
+    for(const chunk of chunks){
       if(viewer.writableLength+chunk.length>maxViewerQueueBytes){
         counters.slowViewerDisconnects++;
         counters.maxQueuedAtSlowDisconnectBytes=Math.max(counters.maxQueuedAtSlowDisconnectBytes,viewer.writableLength);
@@ -269,7 +291,7 @@ export function createLiveFanout({
       counters.viewerBytesQueued+=chunk.length;
       counters.lateJoinReplayBytes+=chunk.length;
     }
-    if(row.recentChunks.length)counters.lateJoinReplays++;
+    if(chunks.length)counters.lateJoinReplays++;
   }
   function deliver(row,chunk,receivedAt){
     row.lastMediaAt=clock();
