@@ -10,7 +10,7 @@ export function createStreamingTsRemux(){
    // Preserve all audio tracks (including alternate commentators) in the
    // single-program video canary. Multiprogram/subtitle/data compatibility
    // must be verified separately before any production integration.
-   '-f','mpegts','-i','pipe:0','-map','0:v:0','-map','0:a','-c','copy',
+   '-protocol_whitelist','pipe','-f','mpegts','-i','pipe:0','-map','0:v:0','-map','0:a','-c','copy',
    '-muxdelay','0','-f','mpegts','pipe:1'],{stdio:['pipe','pipe','pipe']});
  let stderrBytes=0,writing=false,ended=false,stopped=false,closed=false;
  let spawnFailed=false;
