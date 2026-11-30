@@ -686,6 +686,9 @@ export function createLiveFanout({
             attemptController.signal.throwIfAborted();
             target=next;redirectCount++;
           }
+          // Capture numeric HTTP status even when the upstream rejects a
+          // reconnect. Never expose its headers, URL or credentials.
+          status=response.status;hops=redirectCount;
           if(!response.ok||!response.body){
             if([401,403,404,429,456].includes(response.status)){
               if(response.status===429)
@@ -700,7 +703,6 @@ export function createLiveFanout({
             throw Error('provider_not_media');
           // Keep only numeric length and fixed framing classes; never record
           // the original headers, URL, redirect destination or credentials.
-          status=response.status;hops=redirectCount;
           const length=response.headers.get('content-length');
           const encoding=response.headers.get('content-encoding');
           const transfer=response.headers.get('transfer-encoding');
