@@ -13,17 +13,17 @@ import {createTsReplayProbe} from '../src/ts-replay-probe.mjs';
 import {createTsReconnectDiscontinuity} from '../src/ts-reconnect-discontinuity.mjs';
 const dir=mkdtempSync(join(tmpdir(),'blofy-v5-'));
 const cmd=(name,args)=>execFileSync(name,args,{timeout:30000,maxBuffer:8*1024*1024,stdio:['ignore','pipe','pipe']});
-function fixture(name,filter){
+function fixture(name,filter,seconds=4){
   const path=join(dir,name+'.ts');
   cmd('ffmpeg',['-hide_banner','-loglevel','error','-y','-f','lavfi','-i',
     'testsrc2=size=320x180:rate=25','-f','lavfi','-i','sine=frequency=440:sample_rate=48000',
-    '-t','4','-vf',filter,'-c:v','libx264','-threads','1','-preset','ultrafast','-g','25','-bf','0',
+    '-t',String(seconds),'-vf',filter,'-c:v','libx264','-threads','1','-preset','ultrafast','-g','25','-bf','0',
     '-b:v','300k','-maxrate','300k','-bufsize','300k','-c:a','aac','-b:a','64k',
     '-muxrate','550k','-f','mpegts',path]);
   // Validate actual decoded frames and audio, not only sync bytes.
   const hashes=cmd('ffmpeg',['-v','error','-i',path,'-map','0:v:0','-f','framemd5','-']).toString()
     .split('\n').filter(l=>/^\s*\d+,/.test(l)).map(l=>l.split(',').at(-1).trim());
-  assert.equal(hashes.length,100);
+  assert.equal(hashes.length,seconds*25);
   cmd('ffmpeg',['-v','error','-xerror','-i',path,'-map','0:a:0','-f','null','-']);
   return {bytes:readFileSync(path),hashes,path};
 }
@@ -336,7 +336,7 @@ async function integratedRemuxLab(a,b){
   const hashes=cmd('ffmpeg',['-v','error','-i',target,'-map','0:v:0',
    '-fps_mode','passthrough','-f','framemd5','-']).toString().split('\n')
    .filter(l=>/^\s*\d+,/.test(l)).map(l=>l.split(',').at(-1).trim());
-  assert.ok(hashes.length>=150&&hashes.length<=200);
+  assert.ok(hashes.length>=a.hashes.length+b.hashes.length-50&&hashes.length<=a.hashes.length+b.hashes.length);
   // A truncated final picture may be concealed by the decoder; verify the
   // complete prefix and leave terminal drain for a separate test.
   assert.deepEqual(hashes.slice(0,-1),[...a.hashes,...b.hashes].slice(0,hashes.length-1));
@@ -389,7 +389,10 @@ async function concurrentRemuxLab(a,b){
 try{
   const a=fixture('original','null'),b=fixture('different','negate');
   await concurrentRemuxLab(a,b);
-  await integratedRemuxLab(a,b);
+  // The production probe now allows 5 seconds of codec discovery.
+  // Feed 8 seconds before demanding output, retaining an open upstream
+  // and the exact decoded prefix / timestamp assertions across reconnect.
+  await integratedRemuxLab(fixture('long-initial','null',8),b);
   await uhdMultiAudioLab();
   await streamingRemuxLab(a,b);
   timelineRepairLab(a,b);
