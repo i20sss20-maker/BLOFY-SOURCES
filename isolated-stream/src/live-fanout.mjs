@@ -29,6 +29,15 @@ export function relayRetryDelayMs(attempt,channelNumber,activeFeeds,reason='',me
 // Optional V5 flap pacing: retain rapid first recovery but avoid an endless
 // 100ms reconnect loop when a source repeatedly ends after 8–15 seconds.
 // No new request, extra slot, viewer disconnect or relaxed release guard.
+// Opt-in outage pacing: avoid exhausting all retries in a few seconds.
+// Only temporary provider responses/transport faults are eligible.
+export function relayOutageDelayMs(base,attempt,channelNumber,activeFeeds,reason,status){
+  const temporary=reason==='provider_unavailable'&&(status===408||status>=500&&status<=599)||
+    ['other_transport','fanout_read_idle_timeout','relay_origin_unresolved'].includes(reason);
+  if(!temporary)return base;
+  const stagger=activeFeeds>1?(channelNumber*73)%251:0;
+  return Math.max(base,Math.min(8000,1000*2**Math.min(3,Math.max(0,attempt-1))+stagger));
+}
 export function relayFlapDelayMs(base,shortEnds){
   if(shortEnds<3)return base;
   return Math.max(base,Math.min(2000,250*2**Math.min(3,shortEnds-2)));
@@ -99,7 +108,7 @@ export function createLiveFanout({
   initialTransientRetries=0,redirectSourceOrigin='',onEvent=()=>{},
   lateJoinReplayBytes=256*1024,lateJoinReplayAgeMs=3000,reconnectDiscontinuity=false,replayEvidence=false,adaptiveFlapPacing=false,smartBootstrap=false,outputClockEvidence=false,keyframeBootstrap=false,
   maxViewerQueueBytes=2*1024*1024,acquireIngressHold=createRelayIngressHold(),
-  experimentalRemuxFactory=null,experimentalRemuxSourceScope=null
+  experimentalRemuxFactory=null,experimentalRemuxSourceScope=null,extendedRecovery=false
 }={}){
   if(!Number.isInteger(maxFeeds)||maxFeeds<1||maxFeeds>64||
      !Number.isInteger(maxViewersPerFeed)||maxViewersPerFeed<1||maxViewersPerFeed>512||
@@ -119,6 +128,7 @@ export function createLiveFanout({
        lateJoinReplayBytes>1024*1024||
      !Number.isInteger(lateJoinReplayAgeMs)||lateJoinReplayAgeMs<100||lateJoinReplayAgeMs>15000)
     throw new Error('fanout_capacity_invalid');
+  if(typeof extendedRecovery!=='boolean')throw new Error('fanout_extended_recovery_invalid');
   // Unscoped injection is lab-only. An explicitly scoped canary may keep
   // the normal global feed limit, but has just one reserved worker slot.
   const scopedRemux=experimentalRemuxSourceScope!==null;
@@ -794,6 +804,8 @@ export function createLiveFanout({
           // private address or invalid redirect. Retry only within the
           // existing sequential budget; validate again before any GET.
           const transient=['provider_unavailable','other_transport','fanout_read_idle_timeout','relay_origin_unresolved'];
+          // Do not retry permanent HTTP responses in the extended mode.
+          if(extendedRecovery&&reason==='provider_unavailable'&&status!==408&&!(status>=500&&status<=599))transient.shift();
           // A transient initial upstream 5xx or transport reset may succeed
           // on ONE bounded sequential retry. Never retry source access denial,
           // malformed media, private addresses or redirect violations.
@@ -864,6 +876,8 @@ export function createLiveFanout({
           if(paced>delay)counters.adaptiveFlapBackoffs++;
           delay=paced;
         }
+        if(extendedRecovery&&(everDelivered||everInputAccepted))
+          delay=relayOutageDelayMs(delay,retryNumber,row.channelNumber,feeds.size,row.lastFailureReason,row.lastUpstreamEnd?.status);
         row.lastRetryDelayMs=delay;
         try{await sleep(delay,undefined,{signal:row.controller.signal});}
         catch(error){if(!row.controller.signal.aborted)throw error;break;}
