@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import {once,EventEmitter} from 'node:events';
+import {createRelayBroker,relayViewerQueueLimit} from '../src/relay-broker.mjs';
 import {createLiveFanout,relayRetryDelayMs,relayViewerPaceDeadline,relayFlapDelayMs,alignedTsBootstrap} from '../src/live-fanout.mjs';
 
 test('concurrent feed retries are staggered and remain bounded',()=>{
@@ -1445,9 +1446,12 @@ test('opt-in TS reconnect sends discontinuity before new payload and keeps raw P
   assert.equal(stats.reconnectDiscontinuityMarkedPids,1);
   assert.equal(stats.channels[0].transportClock.backwardAcross,1);
   assert.equal(stats.channels[0].transportClock.signalledDiscontinuities,0);
+  assert.equal(stats.channels[0].outputTransportClock.backwardAcross,0);
+  assert.equal(stats.channels[0].outputTransportClock.signalledDiscontinuities,1);
+  assert.equal(stats.channels[0].outputTransportClock.decodedVideoVerified,false);
   assert.equal(calls,2);
   await reader.cancel();
- },{reconnectOnUpstreamEnd:true,reconnectDiscontinuity:true,fetchImpl:async()=>{
+ },{reconnectOnUpstreamEnd:true,reconnectDiscontinuity:true,outputClockEvidence:true,fetchImpl:async()=>{
    calls++;return new Response(new ReadableStream({start(c){if(calls===1){writer=c;c.enqueue(before)}else c.enqueue(after)}}));
  }});
 });
@@ -1550,4 +1554,15 @@ test('V5 recovery counter waits for actual queued TS rather than a split first p
       if(calls===1){first=c;c.enqueue(bytes)}else{second=c;c.enqueue(bytes.subarray(0,50))}
     }}));
   }});
+});
+
+
+test('V5.1 queue tuning preserves default and rejects unsafe values',()=>{
+  assert.equal(relayViewerQueueLimit(undefined),2097152);
+  assert.equal(relayViewerQueueLimit('3145728'),3145728);
+  assert.equal(relayViewerQueueLimit('4194304'),4194304);
+  for(const value of ['0','524287','4194305','Infinity','3e6','',null])
+    assert.throws(()=>relayViewerQueueLimit(value),/relay_viewer_queue_invalid/);
+  const broker=createRelayBroker({runtimeLeaseEnv:{BLOFY_RELAY_VIEWER_QUEUE_BYTES:'3145728'},sharedLiveEnabled:true});
+  assert.equal(broker.stats().fanout.maxViewerQueueBytes,3145728);
 });
