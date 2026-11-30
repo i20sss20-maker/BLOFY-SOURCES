@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import {once,EventEmitter} from 'node:events';
+import {PassThrough} from 'node:stream';
 import {createRelayBroker,relayViewerQueueLimit} from '../src/relay-broker.mjs';
 import {createLiveFanout,relayRetryDelayMs,relayViewerPaceDeadline,relayFlapDelayMs,alignedTsBootstrap,keyframeBootstrapSuffix} from '../src/live-fanout.mjs';
 
@@ -1658,4 +1659,50 @@ test('V5.1 bootstrap prefers most recent PAT and video random-access hint, prese
  }
  const malformed=Buffer.from(whole);malformed[188]=0;
  assert.equal(keyframeBootstrapSuffix(malformed).selected,false);
+});
+
+
+test('V5.1 experimental fanout retains one remux worker across sequential source EOF',{timeout:8000},async()=>{
+ let calls=0,workers=0,stops=0,first;
+ const fixture=mark=>{
+  const b=Buffer.alloc(188*3,mark);
+  for(let p=0;p<b.length;p+=188){b[p]=0x47;b[p+1]=0;b[p+2]=0x64;b[p+3]=0x10|((p/188)&15);}
+  return b;
+ };
+ const a=fixture(0x33),b=fixture(0x44);
+ await service(async(base,fanout)=>{
+  const response=await fetch(base+'/live');assert.equal(response.status,200);
+  const reader=response.body.getReader();
+  const readUntil=async(expected)=>{
+   const parts=[];let n=0;
+   while(n<expected.length){const v=await reader.read();assert.equal(v.done,false);parts.push(Buffer.from(v.value));n+=v.value.length;}
+   assert.deepEqual(Buffer.concat(parts),expected);
+  };
+  // The fake worker deliberately changes a payload byte in every output:
+  // any bypass of its output would fail the byte-for-byte checks.
+  const transformed=bytes=>{const copy=Buffer.from(bytes);for(let p=0;p<copy.length;p+=188)if(copy[p+3]&0x10)copy[p+4]^=1;return copy};
+  await readUntil(transformed(a));first.close();
+  const marker=Buffer.alloc(188,0xff);marker[0]=0x47;marker[1]=0;marker[2]=0x64;marker[3]=0x2f;marker[4]=183;marker[5]=0x80;
+  await readUntil(transformed(Buffer.concat([marker,b])));
+  const stats=fanout.stats();
+  assert.equal(workers,1);assert.equal(calls,2);
+  assert.equal(stats.experimentalRemuxWorkersStarted,1);
+  assert.equal(stats.experimentalRemuxOutputBytes,a.length+marker.length+b.length);
+  assert.equal(stats.experimentalRemuxFailures,0);
+  assert.equal(stats.reconnectRecovered,0,'input acceptance is not verified playback recovery');
+  await reader.cancel();
+ },{maxFeeds:1,reconnectOnUpstreamEnd:true,reconnectDiscontinuity:true,
+   experimentalRemuxFactory:()=>{
+    workers++;const output=new PassThrough();let stopped=false;
+    return {output,async write(bytes){const copy=Buffer.from(bytes);for(let p=0;p<copy.length;p+=188)if(copy[p+3]&0x10)copy[p+4]^=1;output.write(copy);},
+      async stop(){if(!stopped){stopped=true;stops++;output.destroy();}}};
+   },fetchImpl:async()=>{calls++;return new Response(new ReadableStream({start(c){if(calls===1){first=c;c.enqueue(a)}else c.enqueue(b)}}));}
+ });
+ assert.equal(stops,1);
+});
+
+test('V5.1 experimental remux requires bounded feeds and explicit discontinuity mode',()=>{
+ const factory=()=>{throw Error('must not spawn')};
+ assert.throws(()=>createLiveFanout({experimentalRemuxFactory:factory}),/fanout_experimental_remux_invalid/);
+ assert.throws(()=>createLiveFanout({maxFeeds:5,reconnectDiscontinuity:true,experimentalRemuxFactory:factory}),/fanout_experimental_remux_invalid/);
 });
