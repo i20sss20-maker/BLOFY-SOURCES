@@ -232,8 +232,57 @@ async function streamingRemuxLab(a,b){
    clearTimeout(timer);await worker.stop();
  }
 }
+// 4K HEVC + two commentary tracks, generated locally; no external media.
+function uhdFixture(name,color){
+ const path=join(dir,name+'.ts');
+ cmd('ffmpeg',['-hide_banner','-loglevel','error','-y','-f','lavfi','-i',
+  'color=c='+color+':s=3840x2160:r=5','-f','lavfi','-i','sine=frequency=440:sample_rate=48000',
+  '-f','lavfi','-i','sine=frequency=880:sample_rate=48000','-t','2',
+  '-map','0:v:0','-map','1:a:0','-map','2:a:0','-c:v','libx265','-preset','ultrafast',
+  '-x265-params','pools=1:frame-threads=1:log-level=error:keyint=5:bframes=0',
+  '-c:a','aac','-metadata:s:a:0','language=ara','-metadata:s:a:1','language=eng',
+  '-f','mpegts',path]);
+ return readFileSync(path);
+}
+async function uhdMultiAudioLab(){
+ const a=uhdFixture('uhd-first','blue'),b=uhdFixture('uhd-second','red');
+ const marker=createTsReconnectDiscontinuity({mark:true}),second=marker.push(b);marker.finish();
+ const worker=createStreamingTsRemux(),parts=[];
+ let total=0,overflow=false;
+ worker.output.on('data',chunk=>{
+  total+=chunk.length;
+  if(total>8*1024*1024){overflow=true;void worker.stop();return;}
+  parts.push(chunk);
+ });
+ const timer=setTimeout(()=>void worker.stop(),20000);
+ try{
+  for(const bytes of [a,second])for(let i=0;i<bytes.length;i+=65536)await worker.write(bytes.subarray(i,i+65536));
+  worker.end();const result=await worker.completed;
+  assert.equal(result.code,0);assert.equal(overflow,false);
+  const output=join(dir,'uhd-remux.ts');writeFileSync(output,Buffer.concat(parts));
+  const {streams}=JSON.parse(cmd('ffprobe',['-v','error','-show_streams','-of','json',output]).toString());
+  const video=streams.filter(s=>s.codec_type==='video'),audio=streams.filter(s=>s.codec_type==='audio');
+  assert.equal(video.length,1);assert.equal(video[0].codec_name,'hevc');
+  assert.equal(video[0].width,3840);assert.equal(video[0].height,2160);
+  assert.equal(audio.length,2);assert.ok(audio.every(s=>s.codec_name==='aac'));
+  assert.deepEqual(audio.map(s=>s.tags?.language),['ara','eng']);
+  const hashes=cmd('ffmpeg',['-v','error','-xerror','-threads','2','-i',output,'-map','0:v:0',
+    '-fps_mode','passthrough','-f','framemd5','-']).toString().split('\n').filter(l=>/^\s*\d+,/.test(l));
+  assert.equal(hashes.length,20);
+  const sampleCounts=[];
+  for(let i=0;i<2;i++){
+   const pcm=cmd('ffmpeg',['-v','error','-xerror','-i',output,'-map','0:a:'+i,'-ac','1','-ar','48000','-f','s16le','-']);
+   assert.ok(pcm.length>=3.5*48000*2&&pcm.length<=4.5*48000*2);
+   sampleCounts.push(pcm.length/2);
+  }
+  console.log(JSON.stringify({case:'uhd_hevc_two_commentary_tracks',width:3840,height:2160,videoFrames:hashes.length,
+   audioTracks:audio.length,languages:audio.map(s=>s.tags?.language),sampleCounts,transcoded:false,
+   productionIntegrated:false,realTimePresentationVerified:false}));
+ }finally{clearTimeout(timer);await worker.stop();}
+}
 try{
   const a=fixture('original','null'),b=fixture('different','negate');
+  await uhdMultiAudioLab();
   await streamingRemuxLab(a,b);
   timelineRepairLab(a,b);
   check(a,a,true);check(a,b,false);
