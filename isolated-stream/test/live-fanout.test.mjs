@@ -1744,3 +1744,46 @@ test('V5.1 experimental remux stalls are bounded even when worker accepts every 
   assert.ok(writes>=7&&writes<24);
  }finally{broker.close();}
 });
+
+
+test('V5.1 scoped remux canary preserves 16 global feeds and excludes other licensed sources',{timeout:6000},async()=>{
+ const scope='550e8400-e29b-41d4-a716-446655440000',other='550e8400-e29b-41d4-a716-446655440001';
+ let workers=0,opens=0;
+ const data=Buffer.alloc(188*3,0x55);
+ for(let p=0;p<data.length;p+=188){data[p]=0x47;data[p+1]=0;data[p+2]=0x64;data[p+3]=0x10;}
+ const broker=createLiveFanout({maxFeeds:16,reconnectDiscontinuity:true,
+  experimentalRemuxSourceScope:scope,
+  experimentalRemuxFactory:()=>{workers++;const output=new PassThrough();
+   return {output,async write(bytes){output.write(bytes)},async stop(){output.destroy()}};},
+  lookup:async()=>[{address:'8.8.8.8',family:4}],
+  acquireIngressHold:async()=>({ok:true,close:async()=>true}),
+  fetchImpl:async()=>{opens++;return new Response(new ReadableStream({start(c){c.enqueue(data)}}))}});
+ class Viewer extends EventEmitter{
+  headersSent=false;destroyed=false;writableEnded=false;writableLength=0;writes=0;status=null;
+  writeHead(status){this.headersSent=true;this.status=status}
+  write(){this.writes++;return true}
+  end(){this.writableEnded=true;this.emit('close')}
+  destroy(){this.destroyed=true;this.emit('close')}
+ }
+ const a=new Viewer(),b=new Viewer(),busy=new Viewer();
+ const attach=(v,suffix,licensedSourceId)=>broker.handle({method:'GET'},v,'https://licensed.example/live/'+suffix+'.ts',{licensedSourceId,providerMaxConcurrentFeeds:2});
+ const until=async fn=>{const deadline=Date.now()+3000;while(!fn()&&Date.now()<deadline)await new Promise(r=>setTimeout(r,10));assert.ok(fn())};
+ try{
+  await attach(a,'a',scope);await until(()=>a.writes>0);
+  await attach(b,'b',other);await until(()=>b.writes>0);
+  await attach(busy,'c',scope);await until(()=>busy.writableEnded);
+  assert.equal(busy.status,503);assert.equal(workers,1);assert.equal(opens,2);
+  await until(()=>broker.stats().activeFeeds===2);
+  assert.equal(broker.stats().maxFeeds,16);
+  assert.equal(broker.stats().viewers,2);
+ }finally{broker.close()}
+});
+
+test('V5.1 broker remux canary needs explicit licensed scope and discontinuity',()=>{
+ assert.throws(()=>createRelayBroker({sharedLiveEnabled:true,runtimeLeaseEnv:{BLOFY_RELAY_REMUX_CANARY:'1'}}),/relay_remux_canary_config_invalid/);
+ const broker=createRelayBroker({sharedLiveEnabled:true,sharedLiveMaxFeeds:16,runtimeLeaseEnv:{
+  BLOFY_RELAY_REMUX_CANARY:'1',BLOFY_RELAY_REMUX_CANARY_SCOPE:'550e8400-e29b-41d4-a716-446655440000',
+  BLOFY_RELAY_TS_DISCONTINUITY:'1'}});
+ assert.equal(broker.stats().fanout.maxFeeds,16);
+ assert.equal(broker.stats().fanout.experimentalRemuxWorkersStarted,0);
+});
