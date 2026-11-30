@@ -4,7 +4,7 @@ import http from 'node:http';
 import {once,EventEmitter} from 'node:events';
 import {PassThrough} from 'node:stream';
 import {createRelayBroker,relayViewerQueueLimit} from '../src/relay-broker.mjs';
-import {createLiveFanout,relayRetryDelayMs,relayViewerPaceDeadline,relayFlapDelayMs,alignedTsBootstrap,keyframeBootstrapSuffix} from '../src/live-fanout.mjs';
+import {createLiveFanout,relayRetryDelayMs,relayOutageDelayMs,relayViewerPaceDeadline,relayFlapDelayMs,alignedTsBootstrap,keyframeBootstrapSuffix} from '../src/live-fanout.mjs';
 
 test('concurrent feed retries are staggered and remain bounded',()=>{
   assert.equal(relayRetryDelayMs(1,1,1),250);
@@ -1786,4 +1786,52 @@ test('V5.1 broker remux canary needs explicit licensed scope and discontinuity',
   BLOFY_RELAY_TS_DISCONTINUITY:'1'}});
  assert.equal(broker.stats().fanout.maxFeeds,16);
  assert.equal(broker.stats().fanout.experimentalRemuxWorkersStarted,0);
+});
+
+test('extended outage pacing is bounded, staggered and restricted to temporary failures',()=>{
+  assert.equal(relayOutageDelayMs(100,1,1,1,'fanout_upstream_ended',200),100);
+  assert.equal(relayOutageDelayMs(500,2,1,1,'provider_unavailable',503),2000);
+  assert.equal(relayOutageDelayMs(1000,3,1,1,'provider_unavailable',502),4000);
+  assert.equal(relayOutageDelayMs(2000,4,1,1,'provider_unavailable',504),8000);
+  assert.equal(relayOutageDelayMs(2000,5,1,1,'provider_unavailable',503),8000);
+  assert.equal(relayOutageDelayMs(500,2,1,1,'provider_unavailable',400),500);
+  assert.equal(relayOutageDelayMs(500,2,1,1,'provider_denied',429),500);
+  assert.notEqual(relayOutageDelayMs(500,2,1,2,'other_transport',null),
+    relayOutageDelayMs(500,2,2,2,'other_transport',null));
+});
+test('extended recovery keeps a viewer through three consecutive temporary HTTP failures',{timeout:26000},async()=>{
+  let calls=0;
+  const restored=Buffer.from(packet);restored[10]=0x55;
+  await service(async(base,fanout)=>{
+    const response=await fetch(base+'/live',{signal:AbortSignal.timeout(23000)});
+    const reader=response.body.getReader();
+    try{
+      assert.deepEqual(Buffer.from((await reader.read()).value),packet);
+      assert.deepEqual(Buffer.from((await reader.read()).value),restored);
+      assert.equal(calls,5);
+      const stats=fanout.stats();
+      assert.equal(stats.upstreamReconnects,4);
+      assert.equal(stats.reconnectExhaustions,0);
+      assert.equal(stats.viewers,1);
+      assert.ok(stats.events.some(e=>e.kind==='reconnecting'&&e.upstreamEnd?.status===503));
+    }finally{await reader.cancel();}
+  },{reconnectOnUpstreamEnd:true,extendedRecovery:true,maxReconnectAttempts:5,
+    fetchImpl:async()=>{
+      calls++;
+      if(calls===1)return new Response(packet,{headers:{'content-type':'video/mp2t'}});
+      if(calls<=4)return new Response(null,{status:503});
+      return new Response(new ReadableStream({start(c){c.enqueue(restored)}}),
+        {headers:{'content-type':'video/mp2t'}});
+    }});
+});
+test('extended recovery does not retry a permanent HTTP rejection',async()=>{
+  let calls=0;
+  await service(async(base,fanout)=>{
+    const response=await fetch(base+'/live',{signal:AbortSignal.timeout(4000)});
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()),packet);
+    assert.equal(calls,2);
+    assert.equal(fanout.stats().upstreamReconnects,1);
+    assert.ok(fanout.stats().events.some(e=>e.kind==='failed'&&e.upstreamEnd?.status===400));
+  },{reconnectOnUpstreamEnd:true,extendedRecovery:true,maxReconnectAttempts:5,
+    fetchImpl:async()=>++calls===1?new Response(packet,{headers:{'content-type':'video/mp2t'}}):new Response(null,{status:400})});
 });
