@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import {once,EventEmitter} from 'node:events';
-import {createLiveFanout,relayRetryDelayMs,relayViewerPaceDeadline,relayFlapDelayMs} from '../src/live-fanout.mjs';
+import {createLiveFanout,relayRetryDelayMs,relayViewerPaceDeadline,relayFlapDelayMs,alignedTsBootstrap} from '../src/live-fanout.mjs';
 
 test('concurrent feed retries are staggered and remain bounded',()=>{
   assert.equal(relayRetryDelayMs(1,1,1),250);
@@ -1510,4 +1510,17 @@ test('V5 flap pacing preserves fast initial recovery and bounds repeated EOF bac
   assert.equal(relayFlapDelayMs(100,5),2000);
   assert.equal(relayFlapDelayMs(900,3),900);
   for(let i=0;i<20;i++)assert.ok(relayFlapDelayMs(100,i)<=2000);
+});
+
+test('V5 Smart Buffer trims only unaligned bootstrap prefix and preserves tail',()=>{
+  const make=(i)=>{const b=Buffer.alloc(188,i);b[0]=0x47;b[1]=1;b[2]=0;b[3]=0x10|(i&15);return b};
+  const good=Buffer.concat([make(1),make(2),make(3),make(4).subarray(0,51)]);
+  const bytes=Buffer.concat([Buffer.alloc(31,0x55),good]);
+  assert.deepEqual(alignedTsBootstrap([bytes.subarray(0,177),bytes.subarray(177,300),bytes.subarray(300)]),good);
+  assert.equal(alignedTsBootstrap([Buffer.alloc(1000,0x11)]).length,0);
+  assert.equal(alignedTsBootstrap([make(1),make(2)]).length,0);
+  // No alignment when every possible header has invalid adaptation control.
+  const invalid=Buffer.alloc(188*4);for(let i=0;i<invalid.length;i+=188)invalid[i]=0x47;
+  assert.equal(alignedTsBootstrap([invalid]).length,0);
+  assert.deepEqual(alignedTsBootstrap([good]),good);
 });
