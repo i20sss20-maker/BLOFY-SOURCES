@@ -209,7 +209,7 @@ export function createLiveFanout({
     maxInputChunkBytes:0,maxQueuedAtSlowDisconnectBytes:0,
     initialRetries:0,reconnectRecovered:0,sourceOutages:0,
     lateJoinReplays:0,lateJoinReplayBytes:0,
-    viewerPaceWaits:0,viewerPaceWaitMs:0,maxViewerPaceWaitMs:0,viewerPaceBudgetExhausted:0,staleBootstrapChunksSkipped:0,reconnectDiscontinuityMarkedPids:0,reconnectDiscontinuityInsertedPackets:0,discardedPartialTsBytes:0,adaptiveFlapBackoffs:0,bootstrapAlignmentSkipped:0,bootstrapAlignmentTrimmedBytes:0,keyframeBootstrapSelections:0,keyframeBootstrapFallbacks:0,keyframeBootstrapTrimmedBytes:0,experimentalRemuxWorkersStarted:0,experimentalRemuxFailures:0,experimentalRemuxOutputBytes:0,experimentalRemuxInputResumes:0};
+    viewerPaceWaits:0,viewerPaceWaitMs:0,maxViewerPaceWaitMs:0,viewerPaceBudgetExhausted:0,staleBootstrapChunksSkipped:0,reconnectDiscontinuityMarkedPids:0,reconnectDiscontinuityInsertedPackets:0,discardedPartialTsBytes:0,adaptiveFlapBackoffs:0,bootstrapAlignmentSkipped:0,bootstrapAlignmentTrimmedBytes:0,keyframeBootstrapSelections:0,keyframeBootstrapFallbacks:0,keyframeBootstrapTrimmedBytes:0,experimentalRemuxWorkersStarted:0,experimentalRemuxFailures:0,experimentalRemuxOutputBytes:0,experimentalRemuxInputResumes:0,experimentalRemuxOutputStalls:0};
   // Fixed allowlist of diagnostic categories. Never report upstream URL,
   // username/password, IP, ticket or exception message in public metrics.
   const failureReasons=Object.create(null);
@@ -439,7 +439,22 @@ export function createLiveFanout({
     if(row.remux){
       for(let offset=0;offset<chunk.length;offset+=65536){
         if(row.controller.signal.aborted)return 0;
-        try{await row.remux.write(chunk.subarray(offset,offset+65536));}
+        const input=chunk.subarray(offset,offset+65536);
+        // Detect a worker which accepts input indefinitely but emits nothing.
+        // Require both sustained time and substantial input, so ordinary
+        // demux probing or an idle provider cannot trip this guard alone.
+        const now=clock();
+        if(row.remuxPendingSince===null||now<row.remuxPendingSince){
+          row.remuxPendingSince=now;row.remuxPendingBytes=0;
+        }
+        row.remuxPendingBytes=Math.min(1024*1024,row.remuxPendingBytes+input.length);
+        if(row.remuxPendingBytes>=512*1024&&now-row.remuxPendingSince>=10000){
+          counters.experimentalRemuxOutputStalls++;
+          counters.experimentalRemuxFailures++;
+          row.controller.abort();
+          throw Error('remux_output_stalled');
+        }
+        try{await row.remux.write(input);}
         catch{
           if(!row.controller.signal.aborted){counters.experimentalRemuxFailures++;row.controller.abort();}
           throw Error('remux_input_failed');
@@ -551,6 +566,7 @@ export function createLiveFanout({
       if(experimentalRemuxFactory!==null){
         try{
           row.remux=experimentalRemuxFactory();
+          row.remuxPendingBytes=0;row.remuxPendingSince=null;
           counters.experimentalRemuxWorkersStarted++;
           row.outputClockProbe?.beginSession();
           stopRemux=()=>{void row.remux.stop();};
@@ -560,6 +576,8 @@ export function createLiveFanout({
             try{
               for await(const chunk of row.remux.output){
                 if(row.controller.signal.aborted)break;
+                if(!chunk.length)continue;
+                row.remuxPendingBytes=0;row.remuxPendingSince=null;
                 counters.experimentalRemuxOutputBytes+=chunk.length;
                 const queued=await deliverOutputBurst(row,Buffer.from(chunk),clock());
                 if(queued>0&&!everDelivered){everDelivered=true;recordLatency('startup',row.admittedAt);}
