@@ -352,8 +352,43 @@ async function integratedRemuxLab(a,b){
   await new Promise(r=>srv.close(r));
  }
 }
+// Concurrent worker benchmark with real processes and bounded samples.
+// This measures laboratory throughput, not server capacity or live bitrate.
+async function concurrentRemuxLab(a,b){
+ const workers=Array.from({length:4},()=>createStreamingTsRemux());
+ const started=performance.now(),timer=setTimeout(()=>workers.forEach(w=>void w.stop()),20000);
+ const sample=async(worker,index)=>{
+  let bytes=0,overflow=false;const parts=[];
+  worker.output.on('data',chunk=>{
+   bytes+=chunk.length;
+   if(bytes>8*1024*1024){overflow=true;void worker.stop();return;}
+   parts.push(chunk);
+  });
+  const marker=createTsReconnectDiscontinuity({mark:true}),second=marker.push(b.bytes);marker.finish();
+  for(const input of [a.bytes,second])for(let p=0;p<input.length;p+=65536)
+   await worker.write(input.subarray(p,p+65536));
+  worker.end();const result=await worker.completed;
+  assert.equal(result.code,0);assert.equal(overflow,false);
+  return {bytes,parts,index};
+ };
+ try{
+  const results=await Promise.all(workers.map(sample));
+  const elapsedMs=Math.round(performance.now()-started);
+  for(const result of results){
+   const path=join(dir,'parallel-remux-'+result.index+'.ts');
+   writeFileSync(path,Buffer.concat(result.parts));
+   assert.equal(regressions(timelinePackets(path,'v:0')),0);
+   assert.equal(regressions(timelinePackets(path,'a:0')),0);
+  }
+  console.log(JSON.stringify({case:'four_concurrent_real_remux_workers',workers:workers.length,
+   elapsedMs,mediaSecondsPerWorker:8,outputBytes:results.map(r=>r.bytes),
+   aggregateMediaSeconds:32,parentRssBytes:process.memoryUsage().rss,
+   childCpuAndRssMeasured:false,productionCapacityVerified:false}));
+ }finally{clearTimeout(timer);await Promise.all(workers.map(w=>w.stop()));}
+}
 try{
   const a=fixture('original','null'),b=fixture('different','negate');
+  await concurrentRemuxLab(a,b);
   await integratedRemuxLab(a,b);
   await uhdMultiAudioLab();
   await streamingRemuxLab(a,b);
