@@ -280,8 +280,81 @@ async function uhdMultiAudioLab(){
    productionIntegrated:false,realTimePresentationVerified:false}));
  }finally{clearTimeout(timer);await worker.stop();}
 }
+// Exercise the actual fanout with the real subprocess, two HTTP readers,
+// and a source reconnect while both downstream responses remain open.
+async function integratedRemuxLab(a,b){
+ let opens=0,workerStarts=0,worker=null,first=null,second=null;
+ const relay=createLiveFanout({
+  maxFeeds:1,maxViewersPerFeed:2,maxTotalViewers:2,
+  reconnectOnUpstreamEnd:true,reconnectDiscontinuity:true,outputClockEvidence:true,
+  lookup:async()=>[{address:'8.8.8.8',family:4}],
+  acquireIngressHold:async()=>({ok:true,close:async()=>true}),
+  experimentalRemuxFactory:()=>{workerStarts++;worker=createStreamingTsRemux();return worker;},
+  fetchImpl:async()=>{const n=++opens;
+   assert.ok(n<=2);
+   return new Response(new ReadableStream({start(controller){
+    if(n===1)first=controller;else second=controller;
+   }}),{headers:{'content-type':'video/mp2t'}});
+  }
+ });
+ const srv=createServer((req,res)=>void relay.handle(req,res,'https://fixture.example/live/1.ts',
+  {licensedSourceId:'cbb2c574-6010-4db7-a20d-7a23dac9b908',providerMaxConcurrentFeeds:1}));
+ srv.listen(0,'127.0.0.1');await once(srv,'listening');
+ const url='http://127.0.0.1:'+srv.address().port+'/live';
+ const abort=new AbortController(),timer=setTimeout(()=>abort.abort(),20000);
+ const peers=[{chunks:[],size:0,last:0},{chunks:[],size:0,last:0}];
+ const pending=peers.map(async peer=>{
+  const response=await fetch(url,{signal:abort.signal});assert.equal(response.status,200);
+  for await(const chunk of response.body){
+   peer.size+=chunk.length;assert.ok(peer.size<=8*1024*1024);
+   peer.chunks.push(Buffer.from(chunk));peer.last=Date.now();
+  }
+ });
+ for(const task of pending)task.catch(()=>{});
+ const until=async fn=>{const deadline=Date.now()+8000;
+  while(!fn()&&Date.now()<deadline)await new Promise(r=>setTimeout(r,10));
+  assert.ok(fn(),'integrated remux progress timeout');
+ };
+ try{
+  await until(()=>first&&relay.stats().viewers===2);
+  first.enqueue(a.bytes);
+  await until(()=>peers.every(p=>p.size>188*10));
+  const before=peers.map(p=>p.size);
+  first.close();
+  await until(()=>second!==null);
+  second.enqueue(b.bytes);
+  // A small bounded sample is observed while input is still open. Allow
+  // the last incomplete packet/frame to remain in the subprocess.
+  await until(()=>relay.stats().experimentalRemuxInputResumes===1&&peers.every((p,i)=>p.size>before[i]+188*50));
+  await until(()=>peers.every(p=>Date.now()-p.last>=500));
+  const common=Math.floor(Math.min(...peers.map(p=>p.size))/188)*188;
+  const outputs=peers.map(p=>Buffer.concat(p.chunks).subarray(0,common));
+  assert.deepEqual(outputs[0],outputs[1]);
+  const target=join(dir,'integrated-remux.ts');writeFileSync(target,outputs[0]);
+  assert.equal(regressions(timelinePackets(target,'v:0')),0);
+  assert.equal(regressions(timelinePackets(target,'a:0')),0);
+  const hashes=cmd('ffmpeg',['-v','error','-i',target,'-map','0:v:0',
+   '-fps_mode','passthrough','-f','framemd5','-']).toString().split('\n')
+   .filter(l=>/^\s*\d+,/.test(l)).map(l=>l.split(',').at(-1).trim());
+  assert.ok(hashes.length>=150&&hashes.length<=200);
+  // A truncated final picture may be concealed by the decoder; verify the
+  // complete prefix and leave terminal drain for a separate test.
+  assert.deepEqual(hashes.slice(0,-1),[...a.hashes,...b.hashes].slice(0,hashes.length-1));
+  assert.equal(opens,2);assert.equal(workerStarts,1);
+  const stats=relay.stats();assert.equal(stats.viewers,2);
+  assert.equal(stats.experimentalRemuxFailures,0);assert.equal(stats.bufferedBootstrapBytes,0);
+  console.log(JSON.stringify({case:'integrated_fanout_remux_two_http_readers',viewers:2,
+   upstreamSessions:opens,workers:workerStarts,commonBytes:common,decodedPrefixFrames:hashes.length-1,
+   videoDtsRegressions:0,audioDtsRegressions:0,sourceStillOpen:true,realTimePresentationVerified:false}));
+ }finally{
+  clearTimeout(timer);abort.abort();relay.close();srv.closeAllConnections();
+  await Promise.allSettled(pending);if(worker)await worker.stop();
+  await new Promise(r=>srv.close(r));
+ }
+}
 try{
   const a=fixture('original','null'),b=fixture('different','negate');
+  await integratedRemuxLab(a,b);
   await uhdMultiAudioLab();
   await streamingRemuxLab(a,b);
   timelineRepairLab(a,b);
