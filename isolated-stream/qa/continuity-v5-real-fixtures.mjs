@@ -392,9 +392,12 @@ try{
   // The production probe now allows 5 seconds of codec discovery.
   // Feed 8 seconds before demanding output, retaining an open upstream
   // and the exact decoded prefix / timestamp assertions across reconnect.
-  await integratedRemuxLab(fixture('long-initial','null',8),b);
+  const longInitial=fixture('long-initial','null',8);
+  await integratedRemuxLab(longInitial,b);
   await uhdMultiAudioLab();
-  await streamingRemuxLab(a,b);
+  // Exercise the same wider discovery window without closing the input.
+  // Keep full frame equality and both DTS regression assertions intact.
+  await streamingRemuxLab(longInitial,b);
   timelineRepairLab(a,b);
   check(a,a,true);check(a,b,false);
   await relayCheck(a,b);
