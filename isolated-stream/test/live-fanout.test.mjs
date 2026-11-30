@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import {once,EventEmitter} from 'node:events';
-import {createLiveFanout,relayRetryDelayMs,relayViewerPaceDeadline} from '../src/live-fanout.mjs';
+import {createLiveFanout,relayRetryDelayMs,relayViewerPaceDeadline,relayFlapDelayMs} from '../src/live-fanout.mjs';
 
 test('concurrent feed retries are staggered and remain bounded',()=>{
   assert.equal(relayRetryDelayMs(1,1,1),250);
@@ -1500,4 +1500,14 @@ test('repeated upstream bursts cannot accumulate pacing delay for one slow viewe
     assert.equal(stats.viewerPaceBudgetExhausted,1);
     assert.ok(stats.viewerPaceWaitMs<2400,'both bursts share the pacing budget');
   }finally{broker.close()}
+});
+
+test('V5 flap pacing preserves fast initial recovery and bounds repeated EOF backoff',()=>{
+  assert.equal(relayFlapDelayMs(100,0),100);
+  assert.equal(relayFlapDelayMs(100,2),100);
+  assert.equal(relayFlapDelayMs(100,3),500);
+  assert.equal(relayFlapDelayMs(100,4),1000);
+  assert.equal(relayFlapDelayMs(100,5),2000);
+  assert.equal(relayFlapDelayMs(900,3),900);
+  for(let i=0;i<20;i++)assert.ok(relayFlapDelayMs(100,i)<=2000);
 });
