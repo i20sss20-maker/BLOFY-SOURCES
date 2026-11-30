@@ -436,7 +436,11 @@ export function createLiveFanout({
     if(row.remux){
       for(let offset=0;offset<chunk.length;offset+=65536){
         if(row.controller.signal.aborted)return 0;
-        await row.remux.write(chunk.subarray(offset,offset+65536));
+        try{await row.remux.write(chunk.subarray(offset,offset+65536));}
+        catch{
+          if(!row.controller.signal.aborted){counters.experimentalRemuxFailures++;row.controller.abort();}
+          throw Error('remux_input_failed');
+        }
       }
       return 0; // Accepted input is not delivered viewer media.
     }
