@@ -98,7 +98,8 @@ export function createLiveFanout({
   reconnectOnUpstreamEnd=false,maxReconnectAttempts=3,
   initialTransientRetries=0,redirectSourceOrigin='',onEvent=()=>{},
   lateJoinReplayBytes=256*1024,lateJoinReplayAgeMs=3000,reconnectDiscontinuity=false,replayEvidence=false,adaptiveFlapPacing=false,smartBootstrap=false,outputClockEvidence=false,keyframeBootstrap=false,
-  maxViewerQueueBytes=2*1024*1024,acquireIngressHold=createRelayIngressHold()
+  maxViewerQueueBytes=2*1024*1024,acquireIngressHold=createRelayIngressHold(),
+  experimentalRemuxFactory=null
 }={}){
   if(!Number.isInteger(maxFeeds)||maxFeeds<1||maxFeeds>64||
      !Number.isInteger(maxViewersPerFeed)||maxViewersPerFeed<1||maxViewersPerFeed>512||
@@ -118,6 +119,10 @@ export function createLiveFanout({
        lateJoinReplayBytes>1024*1024||
      !Number.isInteger(lateJoinReplayAgeMs)||lateJoinReplayAgeMs<100||lateJoinReplayAgeMs>15000)
     throw new Error('fanout_capacity_invalid');
+  // Lab-only injection, with an explicit four-feed ceiling. No production
+  // broker or environment variable enables this path yet.
+  if(experimentalRemuxFactory!==null&&(typeof experimentalRemuxFactory!=='function'||maxFeeds>4||!reconnectDiscontinuity))
+    throw new Error('fanout_experimental_remux_invalid');
   let approvedRedirectOrigin='';
   try{
     const base=new URL(String(redirectSourceOrigin||''));
@@ -204,7 +209,7 @@ export function createLiveFanout({
     maxInputChunkBytes:0,maxQueuedAtSlowDisconnectBytes:0,
     initialRetries:0,reconnectRecovered:0,sourceOutages:0,
     lateJoinReplays:0,lateJoinReplayBytes:0,
-    viewerPaceWaits:0,viewerPaceWaitMs:0,maxViewerPaceWaitMs:0,viewerPaceBudgetExhausted:0,staleBootstrapChunksSkipped:0,reconnectDiscontinuityMarkedPids:0,reconnectDiscontinuityInsertedPackets:0,discardedPartialTsBytes:0,adaptiveFlapBackoffs:0,bootstrapAlignmentSkipped:0,bootstrapAlignmentTrimmedBytes:0,keyframeBootstrapSelections:0,keyframeBootstrapFallbacks:0,keyframeBootstrapTrimmedBytes:0};
+    viewerPaceWaits:0,viewerPaceWaitMs:0,maxViewerPaceWaitMs:0,viewerPaceBudgetExhausted:0,staleBootstrapChunksSkipped:0,reconnectDiscontinuityMarkedPids:0,reconnectDiscontinuityInsertedPackets:0,discardedPartialTsBytes:0,adaptiveFlapBackoffs:0,bootstrapAlignmentSkipped:0,bootstrapAlignmentTrimmedBytes:0,keyframeBootstrapSelections:0,keyframeBootstrapFallbacks:0,keyframeBootstrapTrimmedBytes:0,experimentalRemuxWorkersStarted:0,experimentalRemuxFailures:0,experimentalRemuxOutputBytes:0,experimentalRemuxInputResumes:0};
   // Fixed allowlist of diagnostic categories. Never report upstream URL,
   // username/password, IP, ticket or exception message in public metrics.
   const failureReasons=Object.create(null);
@@ -428,6 +433,16 @@ export function createLiveFanout({
       counters.reconnectDiscontinuityMarkedPids+=after.markedPids-before.markedPids;
       counters.reconnectDiscontinuityInsertedPackets+=after.insertedPackets-before.insertedPackets;
     }
+    if(row.remux){
+      for(let offset=0;offset<chunk.length;offset+=65536){
+        if(row.controller.signal.aborted)return 0;
+        await row.remux.write(chunk.subarray(offset,offset+65536));
+      }
+      return 0; // Accepted input is not delivered viewer media.
+    }
+    return deliverOutputBurst(row,chunk,receivedAt);
+  }
+  async function deliverOutputBurst(row,chunk,receivedAt){
     // Probe the post-adapter transport separately from the raw source.
     // This is not a decoded-video or client-delivery verification.
     if(row.outputClockProbe){try{row.outputClockProbe.push(chunk)}catch{row.outputClockProbe=null}}
@@ -515,7 +530,8 @@ export function createLiveFanout({
     }
   }
   async function pump(row){
-    let everDelivered=false,failedAttempts=0,initialFailures=0;
+    let everDelivered=false,everInputAccepted=false,failedAttempts=0,initialFailures=0;
+    let remuxTask=null,stopRemux=null;
     let reopening=false,shortEnds=0;
     const pendingReleases=[];
     let hold;
@@ -524,6 +540,34 @@ export function createLiveFanout({
       if(!hold?.ok){
         for(const viewer of row.viewers){if(!viewer.headersSent&&!viewer.destroyed&&!viewer.writableEnded){viewer.writeHead(503,{'retry-after':'3','cache-control':'no-store'});viewer.end('fanout_ingress_unavailable')}}
         return;
+      }
+      if(experimentalRemuxFactory!==null){
+        try{
+          row.remux=experimentalRemuxFactory();
+          counters.experimentalRemuxWorkersStarted++;
+          row.outputClockProbe?.beginSession();
+          stopRemux=()=>{void row.remux.stop();};
+          row.controller.signal.addEventListener('abort',stopRemux,{once:true});
+          if(row.controller.signal.aborted)stopRemux();
+          remuxTask=(async()=>{
+            try{
+              for await(const chunk of row.remux.output){
+                if(row.controller.signal.aborted)break;
+                counters.experimentalRemuxOutputBytes+=chunk.length;
+                const queued=await deliverOutputBurst(row,Buffer.from(chunk),clock());
+                if(queued>0&&!everDelivered){everDelivered=true;recordLatency('startup',row.admittedAt);}
+              }
+              // A worker exit is terminal for this experimental feed.
+              // Never switch a live response back to raw timestamps.
+              if(!row.controller.signal.aborted)throw Error('remux_output_closed');
+            }catch{
+              if(!row.controller.signal.aborted){counters.experimentalRemuxFailures++;row.controller.abort();}
+            }
+          })();
+        }catch{
+          counters.experimentalRemuxFailures++;
+          row.controller.abort();
+        }
       }
       while(!row.controller.signal.aborted&&row.viewers.size){
         let reader=null,response=null,retry=false,firstMediaAt=null,lastMediaAt=null;
@@ -626,9 +670,9 @@ export function createLiveFanout({
           counters.upstreamSessionsOpened++;
           row.sourceStarts++;
           row.clockProbe?.beginSession();
-          row.outputClockProbe?.beginSession();
+          if(!row.remux)row.outputClockProbe?.beginSession();
           row.replayProbe?.beginSession();
-          if(reconnectDiscontinuity===true)row.discontinuity=createTsReconnectDiscontinuity({mark:everDelivered});
+          if(reconnectDiscontinuity===true)row.discontinuity=createTsReconnectDiscontinuity({mark:everDelivered||everInputAccepted});
           // Every accepted upstream session may have a different MPEG-TS
           // program/codec after a permitted reconnect. Evidence is scoped
           // to current publisher only, not the previously connected origin.
@@ -658,6 +702,11 @@ export function createLiveFanout({
           const queueMedia=async value=>{
             receivedBytes+=value.byteLength;
             const queued=await deliverBurst(row,Buffer.from(value),clock());
+            if(row.remux){
+              if(!row.controller.signal.aborted){everInputAccepted=true;
+                if(reopening){counters.experimentalRemuxInputResumes++;reopening=false;}}
+              return;
+            }
             if(queued>0&&!deliveredThisSession){
               deliveredThisSession=true;
               if(!everDelivered)recordLatency('startup',row.admittedAt);
@@ -701,10 +750,11 @@ export function createLiveFanout({
           // A transient initial upstream 5xx or transport reset may succeed
           // on ONE bounded sequential retry. Never retry source access denial,
           // malformed media, private addresses or redirect violations.
-          const transientInitial=!everDelivered&&
+          const hadMedia=everDelivered||everInputAccepted;
+          const transientInitial=!hadMedia&&
             transient.includes(reason)&&initialFailures<initialTransientRetries;
           const canReconnect=reconnectOnUpstreamEnd===true&&
-            everDelivered&&maxReconnectAttempts>0&&
+            hadMedia&&maxReconnectAttempts>0&&
             (transient.includes(reason)||reason==='fanout_upstream_ended');
           // Only a sustained interval of delivered media resets the retry budget.
           // Connection setup time and idle stalls are not healthy playback.
@@ -757,9 +807,9 @@ export function createLiveFanout({
           }
         }
         if(!retry)break;
-        const retryNumber=everDelivered?failedAttempts:initialFailures;
+        const retryNumber=(everDelivered||everInputAccepted)?failedAttempts:initialFailures;
         let delay=relayRetryDelayMs(retryNumber,row.channelNumber,feeds.size,row.lastFailureReason,row.lastUpstreamMediaDurationMs);
-        if(adaptiveFlapPacing===true&&everDelivered){
+        if(adaptiveFlapPacing===true&&(everDelivered||everInputAccepted)){
           const duration=row.lastUpstreamMediaDurationMs;
           if(duration!==null&&duration>=60000)shortEnds=0;
           else if(row.lastFailureReason==='fanout_upstream_ended'&&duration!==null&&duration<30000)shortEnds=Math.min(6,shortEnds+1);
@@ -772,6 +822,12 @@ export function createLiveFanout({
         catch(error){if(!row.controller.signal.aborted)throw error;break;}
       }
     }finally{
+      if(row.remux){
+        if(stopRemux)row.controller.signal.removeEventListener('abort',stopRemux);
+        row.controller.abort();
+        await row.remux.stop();
+        if(remuxTask)await remuxTask;
+      }
       if(pendingReleases.length){
         // A resolved cancellation is the only condition that releases
         // a quarantined source. Do not open fresh source GETs after a
