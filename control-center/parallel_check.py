@@ -80,18 +80,50 @@ async def prepare(browser, account, key, slot):
     row["result"]="prepared" if slot["logged"] else "login_not_confirmed"
     return slot["logged"]
 
-async def start_live(slot):
+async def read_channels(slot):
+    # Read only a bounded existing catalog page. Do not enter the live
+    # view: it automatically opens a potentially different source feed.
     page=slot["page"]
     if not same_origin(page.url):raise RuntimeError("origin")
+    result=await page.evaluate("""async () => {
+        const r=await fetch('/api/page?kind=live&offset=0&limit=36',
+          {credentials:'same-origin',cache:'no-store',redirect:'error',signal:AbortSignal.timeout(25000)});
+        if(!r.ok)return {http:r.status,items:[]};
+        const j=await r.json();
+        return {http:r.status,items:(Array.isArray(j.items)?j.items:[]).slice(0,36).map(x=>({
+          id:String(x.stream_id||x.id||''),name:String(x.name||x.title||'').trim().slice(0,75)
+        }))};
+    }""")
+    slot["row"]["catalogHttp"]=result["http"]
+    return {x["id"]:x["name"] for x in result["items"]
+        if x["id"].isascii() and x["id"].isdigit() and 0<len(x["id"])<=15 and len(x["name"])>=2}
+
+def common_channel(catalogs):
+    if not catalogs:return None
+    # All accounts must expose the same ID. Use a name shared by all
+    # accounts, so the ordinary search interface can locate it reliably.
+    for channel,name in catalogs[0].items():
+        if all(c.get(channel)==name for c in catalogs[1:]):
+            return channel,name
+    return None
+
+async def find_channel(slot,channel,name):
+    page=slot["page"]
+    if not same_origin(page.url):raise RuntimeError("origin")
+    await page.locator('[data-go="search"]:visible').first.click()
+    await page.locator('[data-search-kind="live"]').click()
+    await page.locator("#search-input").fill(name)
+    await page.locator("#search-submit").click()
+    target=page.locator('[data-details="live:'+channel+'"]:visible').first
+    await target.wait_for(timeout=35000)
+    slot["target"]=target
+    slot["row"]["channelReady"]=True
+
+async def start_live(slot):
+    if not same_origin(slot["page"].url):raise RuntimeError("origin")
     slot["start"]=time.monotonic()
-    await page.locator('[data-go="live"]:visible').first.click()
-    # The normal UI opens its default channel. Never switch channels or
-    # create extra upstream feeds in this shared-channel test.
-    selected=page.locator('[data-channel].selected:visible').first
-    await selected.wait_for(timeout=35000)
-    channel=await selected.get_attribute("data-channel")
-    if not channel or not channel.isdigit():raise RuntimeError("channel")
-    return channel
+    await slot["target"].click()
+    slot["row"]["result"]="playback_started"
 
 async def sample(slot,deadline):
     row,page=slot["row"],slot["page"]
@@ -171,14 +203,36 @@ async def run_parallel(browser,accounts,key,seconds,report,checkpoint,observe=No
                 return
             report["prepared"]+=1
             if i+1<len(slots):await asyncio.sleep(login_spacing)
-        # Open the first default channel, then start the other normal players
-        # together. Do not switch away from the first common channel.
-        channel=await start_live(slots[0])
-        outcomes=await asyncio.gather(*(start_live(s) for s in slots[1:]),return_exceptions=True)
-        if any(not isinstance(x,str) or x!=channel for x in outcomes):
-            report["stopReason"]="Default channel did not match in every context; stopped without channel switching."
+        # Confirm a shared entitlement and exact search result BEFORE any
+        # media player is opened. Keep all source connection limits intact.
+        catalogs=[]
+        for i,slot in enumerate(slots):
+            print(f'CATALOG {i+1}/{len(slots)}',flush=True)
+            try:items=await read_channels(slot)
+            except Exception:items={}
+            if not items:
+                slot["row"]["result"]="catalog_unavailable"
+                report["stopReason"]="Catalog not confirmed; no media started."
+                return
+            catalogs.append(items)
+        chosen=common_channel(catalogs)
+        if chosen is None:
+            report["stopReason"]="No identical shared channel in bounded catalog pages; no media started."
             return
+        channel,name=chosen
+        for i,slot in enumerate(slots):
+            print(f'CHANNEL {i+1}/{len(slots)}',flush=True)
+            try:await find_channel(slot,channel,name)
+            except Exception:
+                slot["row"]["result"]="channel_not_found"
+                report["stopReason"]="Exact channel not found in normal search; no media started."
+                return
         report["sameChannelConfirmed"]=True
+        checkpoint()
+        outcomes=await asyncio.gather(*(start_live(s) for s in slots),return_exceptions=True)
+        if any(isinstance(x,BaseException) for x in outcomes):
+            report["stopReason"]="One or more players could not be opened; stopped."
+            return
         print(f'PLAYING {len(slots)} accounts on one common channel',flush=True)
         deadline=time.monotonic()+seconds
         tasks=[asyncio.create_task(sample(s,deadline)) for s in slots]
@@ -246,7 +300,7 @@ def main():
     p=argparse.ArgumentParser(description="BLOFY simultaneous authorized same-channel test")
     p.add_argument("--accounts",required=True,type=Path)
     p.add_argument("--confirm-test-accounts",action="store_true")
-    p.add_argument("--confirm-shared-feed",action="store_true",help="Confirm 30 viewers are authorized and the chosen common feed is within provider limits")
+    p.add_argument("--confirm-shared-feed",action="store_true",help="Confirm 30 viewers are authorized and the prevalidated common feed is within provider limits")
     p.add_argument("--seconds",type=int,choices=(30,60,120),default=60)
     p.add_argument("--include-m3u",action="store_true",help="Convert approximately half the Xtream cases to M3U login without increasing total accounts")
     p.add_argument("--headed",action="store_true")
@@ -269,7 +323,7 @@ def main():
     except (OSError,ValueError,ImportError):p.error("Invalid account file, duplicated accounts, missing dependencies or device key; secrets withheld.")
     stamp=datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")+"-"+secrets.token_hex(3)
     path=args.output/("blofy-parallel-"+stamp+".json")
-    report={"startedAt":utc(),"scope":"simultaneous official browser playback of one common default channel; no provider capacity proof","target":len(accounts),"accounts":[],"completed":False}
+    report={"startedAt":utc(),"scope":"simultaneous official browser playback of one prevalidated common channel; no provider capacity proof","target":len(accounts),"accounts":[],"completed":False}
     def checkpoint():save_report(path,report)
     async def run():
         async with async_playwright() as pw:
