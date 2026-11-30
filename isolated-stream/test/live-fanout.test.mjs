@@ -1524,3 +1524,30 @@ test('V5 Smart Buffer trims only unaligned bootstrap prefix and preserves tail',
   assert.equal(alignedTsBootstrap([invalid]).length,0);
   assert.deepEqual(alignedTsBootstrap([good]),good);
 });
+
+test('V5 recovery counter waits for actual queued TS rather than a split first packet',{timeout:8000},async()=>{
+  let first,second,calls=0;
+  const make=()=>{const b=Buffer.alloc(188,0x55);b[0]=0x47;b[1]=1;b[2]=0;b[3]=0x10;return b;};
+  const bytes=Buffer.concat([make(),make(),make()]);
+  const waitFor=async fn=>{
+    const until=Date.now()+3000;
+    while(!fn()){assert.ok(Date.now()<until,'timed out');await new Promise(r=>setTimeout(r,10));}
+  };
+  await service(async(base,fanout)=>{
+    const response=await fetch(base+'/live'),reader=response.body.getReader();
+    try{
+      let size=0;while(size<bytes.length){const r=await reader.read();assert.equal(r.done,false);size+=r.value.length;}
+      first.close();
+      await waitFor(()=>!!second&&fanout.stats().channels[0]?.sourceStarts===2);
+      await new Promise(r=>setTimeout(r,50));
+      assert.equal(fanout.stats().reconnectRecovered,0);
+      second.enqueue(bytes.subarray(50));
+      await waitFor(()=>fanout.stats().reconnectRecovered===1);
+      assert.equal(calls,2);
+    }finally{await reader.cancel();}
+  },{reconnectOnUpstreamEnd:true,reconnectDiscontinuity:true,fetchImpl:async()=>{
+    calls++;return new Response(new ReadableStream({start(c){
+      if(calls===1){first=c;c.enqueue(bytes)}else{second=c;c.enqueue(bytes.subarray(0,50))}
+    }}));
+  }});
+});
