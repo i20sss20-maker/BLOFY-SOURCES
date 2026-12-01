@@ -35,3 +35,16 @@ route is mounted. The production central authority, stable catalog resolver,
 TLS listener and edge-side distributor still require integration. Poll-based
 revocation is bounded by polling and authority timeout, not an instantaneous
 distributed fence; the existing runtime lease and central holds remain required.
+
+## Increment 3: edge distributor
+Added a separate internal edge distribution component. Each viewer requires a
+trusted authorization callback and trusted route resolution. One HTTPS origin
+request is shared by viewers of the same content and generation. Origins are
+fixed in configuration, redirects denied, provider access never attempted.
+Bounded admission, feed count, viewer count, write queue, recent in-memory
+bootstrap and read deadlines protect the edge. A new generation cannot be
+spliced into the previous stream. No customer route is mounted yet; the
+production gateway, central authority contract, stable IDs and host TLS
+configuration still require integration. Tests use synthetic data only.
+Automatic reconnect/failover and measured decoder compatibility remain later
+gates; the bootstrap is not TimeShift or a recording.
