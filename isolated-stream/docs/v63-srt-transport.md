@@ -12,3 +12,12 @@ identity scheme. Existing TLS owner checks, licensed holds and HTTPS path remain
 unchanged. No new service purchased, ports opened, secret provisioned or
 production deployment. Next: authenticated transport session binding, loss/jitter
 tests, bounded process lifetime, and verified same-owner fallback.
+
+## Increment 2: deterministic local network impairment
+Previous CI passed native SRT encryption, exact 210560 bytes, wrong key rejection,
+and all regression jobs. Added a local UDP intermediary that drops one data
+datagram and reverses one adjacent pair while leaving control messages intact.
+With 400 ms latency, the SRT receiver must recover every one of 200 messages
+byte-for-byte and the sender must report positive retransmissions. This is a
+bounded laboratory test, not a claim about real network loss rates, burst
+loss, host jitter or latency. No proxy or port is deployed to either host.
