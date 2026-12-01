@@ -4,7 +4,7 @@ import http from 'node:http';
 import {once,EventEmitter} from 'node:events';
 import {PassThrough} from 'node:stream';
 import {createRelayBroker,relayViewerQueueLimit} from '../src/relay-broker.mjs';
-import {createLiveFanout,relayRetryDelayMs,relayOutageDelayMs,relayViewerPaceDeadline,relayFlapDelayMs,alignedTsBootstrap,keyframeBootstrapSuffix} from '../src/live-fanout.mjs';
+import {createLiveFanout,relayRetryDelayMs,relayOutageDelayMs,liveAccountCollisionEvidence,relayViewerPaceDeadline,relayFlapDelayMs,alignedTsBootstrap,keyframeBootstrapSuffix} from '../src/live-fanout.mjs';
 
 test('concurrent feed retries are staggered and remain bounded',()=>{
   assert.equal(relayRetryDelayMs(1,1,1),250);
@@ -1834,4 +1834,30 @@ test('extended recovery does not retry a permanent HTTP rejection',async()=>{
     assert.ok(fanout.stats().events.some(e=>e.kind==='failed'&&e.upstreamEnd?.status===400));
   },{reconnectOnUpstreamEnd:true,extendedRecovery:true,maxReconnectAttempts:5,
     fetchImpl:async()=>++calls===1?new Response(packet,{headers:{'content-type':'video/mp2t'}}):new Response(null,{status:400})});
+});
+
+test('account collision evidence recognizes identical live credentials across scopes without disclosing them',()=>{
+ const a='550e8400-e29b-41d4-a716-446655440000',b='550e8400-e29b-41d4-a716-446655440001';
+ const row=(sourceUrl,licensedSourceId,providerMaxConcurrentFeeds)=>({sourceUrl,licensedSourceId,providerMaxConcurrentFeeds});
+ const rows=[
+  row('https://example.com/live/private-user/private-pass/1.ts',a,1),
+  row('https://example.com/live/private-user/private-pass/2.ts',b,1),
+  row('https://example.com/live/private-user/private-pass/3.ts',null,null),
+  row('https://example.com/live/other-user/other-pass/4.ts',a,1),
+  row('https://example.com/opaque/5.ts',null,null),
+  row('https://other.example/live/private-user/private-pass/6.ts',b,1)
+ ];
+ const e=liveAccountCollisionEvidence(rows);
+ assert.deepEqual(e,{recognizedAccounts:3,unknownFeeds:1,unscopedFeeds:2,
+   sharedAccountGroups:1,sharedAccountsAcrossScopes:1,sharedAccountsWithUnscopedFeeds:1,
+   sharedAccountsAboveKnownLimit:1,providerQuotaIndependenceVerified:false});
+ assert.doesNotMatch(JSON.stringify(e),/private-user|private-pass|example\.com|550e8400/);
+});
+test('account collision evidence does not mistake authorized multi-channel delivery for above-limit admission',()=>{
+ const scope='550e8400-e29b-41d4-a716-446655440000';
+ const rows=['1','2'].map(id=>({sourceUrl:'https://example.com/live/u/p/'+id+'.ts',licensedSourceId:scope,providerMaxConcurrentFeeds:2}));
+ const e=liveAccountCollisionEvidence(rows);
+ assert.equal(e.sharedAccountGroups,1);assert.equal(e.sharedAccountsAboveKnownLimit,0);
+ assert.equal(e.sharedAccountsAcrossScopes,0);
+ assert.equal(liveAccountCollisionEvidence([{sourceUrl:'https://example.com/live/%FF/p/1.ts'}]).unknownFeeds,1);
 });
