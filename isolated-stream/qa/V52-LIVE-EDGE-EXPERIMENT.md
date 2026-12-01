@@ -20,3 +20,6 @@ Customer observation: an existing session became approximately two minutes late,
 5. Validate ownership handoff and rollback independently before failover promotion. No TimeShift, customer/account/host changes, capacity change, paid services or production rollout implied by this branch.
 
 The lab's synthetic transport gap and byte delivery tests are not screen-time proof. Do not promote based on those alone.
+
+## Automated paced decoder experiment
+Run `node isolated-stream/qa/v52-wall-clock-decoder.mjs` with FFmpeg/libx264 available. It generates two independent H.264/AAC sessions with a visual binary source frame marker, paces TS against a monotonic wall clock, and joins a fresh viewer on the same feed after an induced gap. It compares retained HTTP to experimental response reset, records decoder-output arrival time for matched markers and confirms no additional simultaneous source connection. Nominal source timestamps are generated, not measured at a real provider. Decoder output arrival is not screen presentation; the manual player acceptance gates above remain mandatory.
