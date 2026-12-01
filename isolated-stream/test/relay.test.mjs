@@ -699,3 +699,49 @@ test('relay health excludes expired capabilities without new grant issuance',asy
   assert.equal(broker.stats().security.grantsIssued,1);
  }finally{await broker.drain();server.closeAllConnections();await new Promise(r=>server.close(r));}
 });
+
+test('drain completion waits for an admission in flight to release its hold',async()=>{
+ const {createServer}=await import('node:http');
+ let enterAdmission,releaseAdmission,enterCleanup,releaseCleanup;
+ const admissionEntered=new Promise(r=>enterAdmission=r);
+ const admissionGate=new Promise(r=>releaseAdmission=r);
+ const cleanupEntered=new Promise(r=>enterCleanup=r);
+ const cleanupGate=new Promise(r=>releaseCleanup=r);
+ let fetchCalls=0;
+ const broker=createRelayBroker({sharedToken:shared,runtimeLeaseEnv:{},
+  allowIngress:async()=>true,
+  lookup:async()=>[{address:'93.184.216.34',family:4}],
+  acquireIngressHold:async()=>{
+   enterAdmission();await admissionGate;
+   return {ok:true,close:async()=>{enterCleanup();await cleanupGate;return true;}};
+  },
+  fetchImpl:async()=>{fetchCalls++;return new Response(ts);}
+ });
+ const server=createServer((req,res)=>{
+  if(req.url?.startsWith('/internal/relay-grants'))void broker.issue(req,res);
+  else void broker.relay(req,res);
+ });
+ server.listen(0,'127.0.0.1');await once(server,'listening');
+ const origin='http://127.0.0.1:'+server.address().port;
+ try{
+  const grant=await issue(origin);assert.equal(grant.status,201);
+  const token=await grant.json();
+  const request=fetch(origin+token.path,{signal:AbortSignal.timeout(4000)});
+  await admissionEntered;
+  let drained=false;
+  const drain=broker.drain().then(result=>{drained=true;return result;});
+  releaseAdmission();
+  await cleanupEntered;
+  assert.equal(drained,false);
+  assert.equal(broker.stats().pendingIngressHolds,1);
+  releaseCleanup();
+  assert.equal((await request).status,503);
+  assert.equal((await drain).unconfirmedIngressReleases,0);
+  assert.equal(broker.stats().activeDirectRequests,0);
+  assert.equal(broker.stats().pendingIngressHolds,0);
+  assert.equal(fetchCalls,0);
+ }finally{
+  releaseAdmission();releaseCleanup();await broker.drain();
+  server.closeAllConnections();await new Promise(r=>server.close(r));
+ }
+});
