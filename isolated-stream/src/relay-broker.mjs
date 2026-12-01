@@ -312,6 +312,10 @@ export function createRelayBroker({
     req.once('aborted',onAborted);
     res.once('close',onClose);
     let upstream;
+    // Recheck ownership after each async DNS/redirect step. Aborting fetch
+    // is necessary, but not sufficient for an injected/noncooperative fetch.
+    const directFenced=()=>draining||!runtimeLease.allows()||controller.signal.aborted||req.aborted||res.destroyed||res.writableEnded;
+    const rejectDirectFence=()=>{if(!res.destroyed&&!res.writableEnded)return rejectDrain(res);};
     try{
       let target=await assertPublicMediaUrl(row.sourceUrl,{lookup});
       const originalOrigin=target.origin;
@@ -329,11 +333,13 @@ export function createRelayBroker({
       // Keep at most three validated provider redirects and five total calls.
       const firstByteRange=/^bytes=0-(?:[0-9]{0,12})$/i.test(headers.range||'');
       for(let i=0;i<5;i++){
+        if(directFenced())return rejectDirectFence();
         const timer=setTimeout(()=>controller.abort(),12000);
         try{
           upstream=await fetchImpl(target,{method:req.method,headers,redirect:'manual',
             signal:controller.signal});
         }finally{clearTimeout(timer)}
+        if(directFenced())return rejectDirectFence();
         if([301,302,303,307,308].includes(upstream.status)){
           const location=upstream.headers.get('location');
           await upstream.body?.cancel().catch(()=>{});
@@ -385,6 +391,10 @@ export function createRelayBroker({
       catch{throw new Error(controller.signal.reason?.message==='relay_first_byte_timeout'
         ?'relay_first_byte_timeout':'relay_upstream_read_failed')}
       finally{clearTimeout(firstByteTimer)}
+      if(directFenced()){
+        try{await reader.cancel()}catch{}finally{try{reader.releaseLock()}catch{}}
+        return rejectDirectFence();
+      }
       if(first.done||!inspect(first.value,mime,row.kind)){
         await reader.cancel().catch(()=>{});
         return failRelay(res,'relay_not_playable_media');
