@@ -13,6 +13,44 @@ import {createRelayIngressHold} from './engine-ingress-hold.mjs';
 // Keep retry storms from synchronizing independent licensed feeds. A single
 // feed keeps the existing delay; concurrent feeds get a bounded per-feed
 // offset without opening overlapping upstream connections.
+// Compare only recognized Xtream live-account identities locally. Return
+// aggregate counts, not the credential, URL, scope ID or a persistent hash.
+// Different origin/credential tuples do not prove independent provider quotas.
+export function liveAccountCollisionEvidence(rows){
+  const groups=new Map();
+  let unknownFeeds=0,unscopedFeeds=0;
+  for(const row of rows){
+    if(!row.licensedSourceId)unscopedFeeds++;
+    let account;
+    try{
+      const url=new URL(row.sourceUrl);
+      const parts=url.pathname.split('/');
+      if(parts.length===5&&parts[1]==='live'&&parts[2]&&parts[3]&&parts[4]){
+        account=JSON.stringify([url.origin,decodeURIComponent(parts[2]),decodeURIComponent(parts[3])]);
+      }else{
+        const u=url.searchParams.getAll('username'),p=url.searchParams.getAll('password');
+        if(u.length===1&&p.length===1&&u[0]&&p[0])
+          account=JSON.stringify([url.origin,u[0],p[0]]);
+      }
+    }catch{}
+    if(account===undefined){unknownFeeds++;continue;}
+    let group=groups.get(account);
+    if(!group){group={feeds:0,scopes:new Set(),limits:[],unscoped:0};groups.set(account,group);}
+    group.feeds++;
+    if(row.licensedSourceId){
+      group.scopes.add(row.licensedSourceId);
+      if(Number.isSafeInteger(row.providerMaxConcurrentFeeds))group.limits.push(row.providerMaxConcurrentFeeds);
+    }else group.unscoped++;
+  }
+  const shared=[...groups.values()].filter(g=>g.feeds>1);
+  return {recognizedAccounts:groups.size,unknownFeeds,unscopedFeeds,
+    sharedAccountGroups:shared.length,
+    sharedAccountsAcrossScopes:shared.filter(g=>g.scopes.size>1).length,
+    sharedAccountsWithUnscopedFeeds:shared.filter(g=>g.unscoped>0).length,
+    sharedAccountsAboveKnownLimit:shared.filter(g=>g.limits.length&&g.feeds>Math.min(...g.limits)).length,
+    providerQuotaIndependenceVerified:false};
+}
+
 export function relayRetryDelayMs(attempt,channelNumber,activeFeeds,reason='',mediaDurationMs=0){
   // A clean EOF has already ended the response. The caller still waits for
   // the existing release guard before retrying. Reduce only the first EOF
@@ -1089,6 +1127,7 @@ export function createLiveFanout({
     // Scaling replicas without a single shared origin / distributed lease
     // must never be advertised as more upstream capacity.
     quotaScope:'one_media_process',crossReplicaQuotaGuaranteed:false,
+    accountCollisionEvidence:liveAccountCollisionEvidence(feeds.values()),
     cooldownFeeds:[...cooldowns.values()].filter(v=>v.retryAt>clock()).length,
     ...counters,failureReasons:{...failureReasons},
     mediaLatency:{scope:'shared_ts_transport_only',decodedVideoVerified:false,
