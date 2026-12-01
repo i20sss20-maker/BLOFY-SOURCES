@@ -231,7 +231,7 @@ export function createLiveFanout({
       maxMs:values.length?values[values.length-1]:null};
   }
   function event(row,kind,reason='',details=null){
-    const knownKinds=new Set(['connected','reconnecting','recovered','failed','idle','slow_viewer_disconnect','experimental_recovery_viewer_reset']);
+    const knownKinds=new Set(['connected','reconnecting','recovered','failed','idle','slow_viewer_disconnect','viewer_write_failed','experimental_recovery_viewer_reset']);
     if(!knownKinds.has(kind))return;
     const item={channel:row.channelNumber,kind,at:clock()};
     if(kind==='slow_viewer_disconnect'&&details){
@@ -266,7 +266,7 @@ export function createLiveFanout({
     }
     recentEvents.unshift(item);
     if(recentEvents.length>32)recentEvents.length=32;
-    if(['reconnecting','failed','slow_viewer_disconnect'].includes(kind)){
+    if(['reconnecting','failed','slow_viewer_disconnect','viewer_write_failed'].includes(kind)){
       recentIncidents.unshift(item);
       if(recentIncidents.length>64)recentIncidents.length=64;
     }
@@ -284,6 +284,7 @@ export function createLiveFanout({
     maxInputChunkBytes:0,maxQueuedAtSlowDisconnectBytes:0,
     initialRetries:0,reconnectRecovered:0,sourceOutages:0,
     recoveryTransportGapSamples:0,maxRecoveryTransportGapMs:0,experimentalRecoveryViewerResets:0,
+    viewerWriteFailures:0,
     lateJoinReplays:0,lateJoinReplayBytes:0,bootstrapQueueBudgetSkips:0,
     viewerGroupPaceWaits:0,viewerGroupPaceWaitMs:0,viewerProgressGraceWaits:0,viewerPaceWaits:0,viewerPaceWaitMs:0,maxViewerPaceWaitMs:0,viewerPaceBudgetExhausted:0,staleBootstrapChunksSkipped:0,reconnectDiscontinuityMarkedPids:0,reconnectDiscontinuityInsertedPackets:0,discardedPartialTsBytes:0,adaptiveFlapBackoffs:0,bootstrapAlignmentSkipped:0,bootstrapAlignmentTrimmedBytes:0,keyframeBootstrapSelections:0,keyframeBootstrapFallbacks:0,keyframeBootstrapTrimmedBytes:0,experimentalRemuxWorkersStarted:0,experimentalRemuxFailures:0,experimentalRemuxOutputBytes:0,experimentalRemuxInputResumes:0,experimentalRemuxOutputStalls:0};
   // Fixed allowlist of diagnostic categories. Never report upstream URL,
@@ -385,6 +386,18 @@ export function createLiveFanout({
     row.recentBytes+=value.length;
     pruneRecent(row,now);
   }
+  // A synchronous write failure belongs to this response, not the shared
+  // upstream. Retire only that viewer; never log arbitrary error text.
+  function writeViewer(row,viewer,chunk){
+    try{viewer.write(chunk);return true;}
+    catch{
+      counters.viewerWriteFailures++;
+      event(row,'viewer_write_failed');
+      row.viewers.delete(viewer);
+      if(!viewer.destroyed){try{viewer.destroy()}catch{}}
+      return false;
+    }
+  }
   function replayRecent(row,viewer){
     if(row.state!=='ready'||viewer.destroyed||viewer.writableEnded)return;
     pruneRecent(row,clock());
@@ -418,7 +431,7 @@ export function createLiveFanout({
         if(!viewer.destroyed)viewer.destroy();
         return;
       }
-      viewer.write(chunk);
+      if(!writeViewer(row,viewer,chunk))return;
       counters.viewerBytesQueued+=chunk.length;
       counters.lateJoinReplayBytes+=chunk.length;
     }
@@ -472,7 +485,7 @@ export function createLiveFanout({
       }
       // write() returning false only signals backpressure, not a dropped
       // client. Retain the connection while its bounded queue drains.
-      viewer.write(chunk);
+      if(!writeViewer(row,viewer,chunk))continue;
       counters.viewerBytesQueued+=chunk.length;
       queued+=chunk.length;
     }
