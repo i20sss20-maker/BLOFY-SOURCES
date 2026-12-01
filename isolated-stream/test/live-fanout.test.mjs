@@ -1928,9 +1928,11 @@ test('V5.2 one progress grace survives multiple slices of the same burst',{timeo
   const viewer=new Viewer();
   try{
     await broker.handle({method:'GET'},viewer,SOURCE);
-    // 188000 bytes: two output slices, both need pacing. The first
-    // enters grace; the second must use the remaining original grace.
-    writer.enqueue(Buffer.concat(Array.from({length:1000},()=>packet)));
+    // packet contains three TS packets (564 bytes). Use exactly two
+    // output slices; the second must use the remaining original grace.
+    const burst=Buffer.concat(Array.from({length:333},()=>packet));
+    assert.ok(burst.length>128*1024&&burst.length<=256*1024);
+    writer.enqueue(burst);
     const until=performance.now()+3500;
     while(viewer.writes<2&&!viewer.destroyed&&performance.now()<until)
       await new Promise(r=>setTimeout(r,20));
