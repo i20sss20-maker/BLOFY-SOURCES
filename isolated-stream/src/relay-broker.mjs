@@ -118,7 +118,7 @@ export function createRelayBroker({
   // Non-shared VOD/TS relay clients are not counted by shared fanout.
   // Track their response lifecycle so an idle shared-source recovery can
   // NEVER restart this process during an unrelated customer download.
-  let activeDirectMediaClients=0;
+  let activeDirectMediaClients=0,activeDirectRequests=0;
   let draining=false;
   let pendingIngressHolds=0,unconfirmedIngressReleases=0;
   let finishDrain;
@@ -288,10 +288,13 @@ export function createRelayBroker({
         return failRelay(res,'relay_provider_unavailable');
       }
     }
+    // Count HEAD, GET and admission-in-flight as direct requests. The
+    // idle orphan recovery must not restart during any of these operations.
+    activeDirectRequests++;
     const ingressHold=await acquireTrackedHold();
-    if(!ingressHold?.ok)return rejectDrain(res);
+    if(!ingressHold?.ok){activeDirectRequests--;return rejectDrain(res);}
     if(draining||req.aborted||res.destroyed||res.writableEnded){
-      await ingressHold.close().catch(()=>{});
+      try{await ingressHold.close().catch(()=>{});}finally{activeDirectRequests--;}
       if(!res.destroyed&&!res.writableEnded)return rejectDrain(res);
       return;
     }
@@ -459,7 +462,7 @@ export function createRelayBroker({
       if(upstream?.body&&!upstream.bodyUsed){try{await upstream.body.cancel()}catch{}}
       // The registered local request ended; provider-wide release remains an
       // independent check. A lost close acknowledgement leaves a durable hold.
-      await ingressHold.close().catch(()=>{});
+      try{await ingressHold.close().catch(()=>{});}finally{activeDirectRequests--;}
     }
   }
   function drain(){
@@ -479,7 +482,7 @@ export function createRelayBroker({
       finally{clearTimeout(deadline);terminateRuntime()}
     }});
   return {enabled,issue,relay,drain,stats:()=>({enabled,activeTickets:tickets.size,runtimeLease:runtimeLease.status(),
-    sharedLiveEnabled,activeDirectMediaClients,pendingIngressHolds,unconfirmedIngressReleases,fanout:fanout.stats(),
+    sharedLiveEnabled,activeDirectMediaClients,activeDirectRequests,draining,pendingIngressHolds,unconfirmedIngressReleases,fanout:fanout.stats(),
     security:{grantsIssued:quota.grantsIssued,
       issuerAuthDenied:quota.issuerAuthDenied,
       issuanceThrottled:quota.issuanceThrottled,
