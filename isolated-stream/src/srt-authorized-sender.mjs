@@ -6,7 +6,7 @@ import {createTsPacketFramer} from './ts-packet-framer.mjs';
 // No provider URL, credentials, separate upstream admission or public route.
 // The trusted caller supplies the scoped grant and independent peer secret.
 export function createAuthorizedSrtSender({session,binary,originBase,peerSecret,grant,
- fetchImpl=fetch,firstByteMs=8000,idleMs=10000}={}){
+ fetchImpl=fetch,firstByteMs=8000,idleMs=10000,network={}}={}){
  const url=new URL(originBase);
  if(url.protocol!=='http:'||url.hostname!=='127.0.0.1'||!url.port||
   url.href!==url.origin+'/'||!session||!['hostbrr','linode'].includes(session.edge)||
@@ -18,7 +18,8 @@ export function createAuthorizedSrtSender({session,binary,originBase,peerSecret,
   throw Error('srt_authorized_sender_config');
  const controller=new AbortController();
  const worker=createSrtPipeWorker({binary,mode:'send',passphrase:session.passphrase,
-  latencyMs:session.latencyMs,signal:controller.signal});
+  latencyMs:session.latencyMs,signal:controller.signal,
+  localAddress:network.localAddress,peerAddress:network.peerAddress,port:network.port});
  let timer,closed=false;
  function stop(){if(!controller.signal.aborted)controller.abort();worker.stop();clearTimeout(timer)}
  const abort=()=>stop();

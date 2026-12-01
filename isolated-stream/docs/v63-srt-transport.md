@@ -112,3 +112,13 @@ in production image. The retired-relay guard now also blocks V6 internal
 routes. No automatic fallback on ambiguity. Remaining acceptance gates:
 restricted cross-host native address/port configuration, real host ACL and
 TLS tests, source-release proof, full V6 integration and final rollout.
+
+## Increment 11: restricted network candidate
+Native sender binds a configured literal IPv4 and port and checks the accepted
+peer address before marking ready; receiver binds its own configured address
+and connects only to its configured peer. Bounded port allocation is retained
+until confirmed worker closure. Loopback defaults preserved. Operator must
+supply actual addresses and firewall allowlist; no host configuration changed.
+The peer address check is defense in depth, not a replacement for encryption
+or firewall ACL. Network pilot still requires host-specific validation and
+release-safe fallback; it is not enabled by default.

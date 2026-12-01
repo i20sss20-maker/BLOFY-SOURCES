@@ -1,16 +1,18 @@
 import {spawn} from 'node:child_process';
 import {isAbsolute} from 'node:path';
+import {isSrtHostAddress} from './srt-network-policy.mjs';
 // No network destination supplied by a customer. The native candidate is
-// loopback-only. Secrets travel through fd 3, never argv or child environment.
+// pinned by the trusted operator. Secrets travel through fd 3, never argv or child environment.
 export function createSrtPipeWorker({binary,mode,port=0,latencyMs=400,passphrase,signal,
- startupMs=5000,spawnImpl=spawn}={}){
+ startupMs=5000,localAddress='127.0.0.1',peerAddress='127.0.0.1',spawnImpl=spawn}={}){
  if(typeof binary!=='string'||!isAbsolute(binary)||!['send','receive'].includes(mode)||
+  !isSrtHostAddress(localAddress)||!isSrtHostAddress(peerAddress)||
   !Number.isInteger(port)||port<0||port>65535||mode==='receive'&&port===0||
   !Number.isInteger(latencyMs)||latencyMs<120||latencyMs>2000||
   typeof passphrase!=='string'||!/^[A-Za-z0-9_-]{43}$/.test(passphrase)||
   !Number.isInteger(startupMs)||startupMs<100||startupMs>10000||signal?.aborted)
   throw Error('srt_pipe_config_invalid');
- const child=spawnImpl(binary,[mode,String(port),String(latencyMs)],{
+ const child=spawnImpl(binary,[mode,String(port),String(latencyMs),localAddress,peerAddress],{
   stdio:['pipe','pipe','pipe','pipe','pipe'],cwd:'/',env:{PATH:'/usr/bin:/bin',LANG:'C'}});
  let closed=false,stopping=false,readySeen=false,boundSeen=false,control='',resolveReady,resolveBound;
  const ready=new Promise(r=>{resolveReady=r}),bound=new Promise(r=>{resolveBound=r});

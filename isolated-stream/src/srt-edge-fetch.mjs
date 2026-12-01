@@ -3,7 +3,7 @@ import {createSrtPipeWorker} from './srt-pipe-worker.mjs';
 // Internal edge fetch adapter. Negotiation is injected by a trusted control
 // plane; production TLS negotiation and cross-host sockets are NOT mounted.
 // No fallback after partial delivery and no direct provider access.
-export function createSrtEdgeFetch({binary,originBase,negotiate}={}){
+export function createSrtEdgeFetch({binary,originBase,negotiate,network={}}={}){
  const origin=new URL(originBase);
  if(origin.protocol!=='https:'||origin.href!==origin.origin+'/'||
   typeof negotiate!=='function')throw Error('srt_edge_config_invalid');
@@ -24,9 +24,11 @@ export function createSrtEdgeFetch({binary,originBase,negotiate}={}){
   };
   try{
    if(signal?.aborted)throw Error('srt_edge_aborted');
+   if(network.minPort!==undefined&&(session.port<network.minPort||session.port>network.maxPort))throw Error('srt_edge_port_denied');
    signal?.addEventListener('abort',stop,{once:true});
    worker=createSrtPipeWorker({binary,mode:'receive',port:session.port,
-    latencyMs:session.latencyMs,passphrase:session.passphrase,signal});
+    latencyMs:session.latencyMs,passphrase:session.passphrase,signal,
+    localAddress:network.localAddress,peerAddress:network.peerAddress});
    if(!await worker.ready||signal?.aborted)throw Error('srt_edge_not_ready');
    // Receiver output is a backpressured Web stream; cancellation closes
    // both receiver and negotiated sender. Never expose session secrets.
