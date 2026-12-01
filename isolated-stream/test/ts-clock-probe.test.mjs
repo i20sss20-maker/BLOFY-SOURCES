@@ -57,3 +57,38 @@ test('malformed PCR reserved bits, extension and adaptation length do not poison
  const s=probe.summary();
  assert.equal(s.samples,2);assert.equal(s.forwardWithin,0);assert.equal(s.backwardWithin,0);
 });
+
+test('PCR boundary magnitude reports a two minute clock reset but not playback delay',()=>{
+ const probe=createTsClockProbe();
+ probe.beginSession();
+ probe.push(Buffer.concat([pcr(120*90000),pcr(121*90000)]));
+ probe.beginSession();
+ probe.push(Buffer.concat([pcr(90000),pcr(180000)]));
+ let s=probe.summary();
+ assert.equal(s.lastBoundaryDeltaMs,-120000);
+ assert.equal(s.maxBackwardAcrossMs,120000);
+ assert.equal(s.maxForwardAcrossMs,0);
+ assert.equal(s.decodedVideoVerified,false);
+ probe.beginSession();
+ assert.equal(probe.summary().lastBoundaryDeltaMs,null);
+ probe.push(Buffer.concat([pcr(32*90000),pcr(33*90000)]));
+ s=probe.summary();
+ assert.equal(s.lastBoundaryDeltaMs,30000);
+ assert.equal(s.maxForwardAcrossMs,30000);
+ assert.equal(s.maxBackwardAcrossMs,120000);
+ probe.beginSession();
+ probe.push(Buffer.concat([pcr(90000,{discontinuity:true}),pcr(180000)]));
+ assert.equal(probe.summary().lastBoundaryDeltaMs,null);
+ assert.equal(probe.summary().maxBackwardAcrossMs,120000);
+});
+test('PCR wrap is a normal boundary advance, not a large backward reset',()=>{
+ const probe=createTsClockProbe();
+ probe.beginSession();
+ probe.push(Buffer.concat([pcr(2**33-90000),pcr(2**33-45000)]));
+ probe.beginSession();
+ probe.push(Buffer.concat([pcr(45000),pcr(90000)]));
+ const s=probe.summary();
+ assert.equal(s.lastBoundaryDeltaMs,1000);
+ assert.equal(s.maxBackwardAcrossMs,0);
+ assert.equal(s.maxForwardAcrossMs,0);
+});
