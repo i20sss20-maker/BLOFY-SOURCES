@@ -146,7 +146,7 @@ export function createLiveFanout({
   initialTransientRetries=0,redirectSourceOrigin='',onEvent=()=>{},
   lateJoinReplayBytes=256*1024,lateJoinReplayAgeMs=3000,reconnectDiscontinuity=false,replayEvidence=false,adaptiveFlapPacing=false,smartBootstrap=false,outputClockEvidence=false,keyframeBootstrap=false,
   maxViewerQueueBytes=2*1024*1024,acquireIngressHold=createRelayIngressHold(),
-  experimentalRemuxFactory=null,experimentalRemuxSourceScope=null,extendedRecovery=false,progressAwarePacing=false,experimentalResetAfterRecoveryGapMs=null
+  experimentalRemuxFactory=null,experimentalRemuxSourceScope=null,extendedRecovery=false,progressAwarePacing=false,groupProgressPacing=false,experimentalResetAfterRecoveryGapMs=null
 }={}){
   if(!Number.isInteger(maxFeeds)||maxFeeds<1||maxFeeds>64||
      !Number.isInteger(maxViewersPerFeed)||maxViewersPerFeed<1||maxViewersPerFeed>512||
@@ -167,7 +167,7 @@ export function createLiveFanout({
      !Number.isInteger(lateJoinReplayAgeMs)||lateJoinReplayAgeMs<100||lateJoinReplayAgeMs>15000)
     throw new Error('fanout_capacity_invalid');
   if(typeof extendedRecovery!=='boolean')throw new Error('fanout_extended_recovery_invalid');
-  if(typeof progressAwarePacing!=='boolean')throw new Error('fanout_progress_pacing_invalid');
+  if(typeof progressAwarePacing!=='boolean'||typeof groupProgressPacing!=='boolean')throw new Error('fanout_progress_pacing_invalid');
   // Lab injection only: never enabled by relay-broker/environment. The
   // measured transport gap is NOT decoded live latency. Compare this forced
   // response reset with retained HTTP in real players before exposing a flag.
@@ -285,7 +285,7 @@ export function createLiveFanout({
     initialRetries:0,reconnectRecovered:0,sourceOutages:0,
     recoveryTransportGapSamples:0,maxRecoveryTransportGapMs:0,experimentalRecoveryViewerResets:0,
     lateJoinReplays:0,lateJoinReplayBytes:0,
-    viewerProgressGraceWaits:0,viewerPaceWaits:0,viewerPaceWaitMs:0,maxViewerPaceWaitMs:0,viewerPaceBudgetExhausted:0,staleBootstrapChunksSkipped:0,reconnectDiscontinuityMarkedPids:0,reconnectDiscontinuityInsertedPackets:0,discardedPartialTsBytes:0,adaptiveFlapBackoffs:0,bootstrapAlignmentSkipped:0,bootstrapAlignmentTrimmedBytes:0,keyframeBootstrapSelections:0,keyframeBootstrapFallbacks:0,keyframeBootstrapTrimmedBytes:0,experimentalRemuxWorkersStarted:0,experimentalRemuxFailures:0,experimentalRemuxOutputBytes:0,experimentalRemuxInputResumes:0,experimentalRemuxOutputStalls:0};
+    viewerGroupPaceWaits:0,viewerGroupPaceWaitMs:0,viewerProgressGraceWaits:0,viewerPaceWaits:0,viewerPaceWaitMs:0,maxViewerPaceWaitMs:0,viewerPaceBudgetExhausted:0,staleBootstrapChunksSkipped:0,reconnectDiscontinuityMarkedPids:0,reconnectDiscontinuityInsertedPackets:0,discardedPartialTsBytes:0,adaptiveFlapBackoffs:0,bootstrapAlignmentSkipped:0,bootstrapAlignmentTrimmedBytes:0,keyframeBootstrapSelections:0,keyframeBootstrapFallbacks:0,keyframeBootstrapTrimmedBytes:0,experimentalRemuxWorkersStarted:0,experimentalRemuxFailures:0,experimentalRemuxOutputBytes:0,experimentalRemuxInputResumes:0,experimentalRemuxOutputStalls:0};
   // Fixed allowlist of diagnostic categories. Never report upstream URL,
   // username/password, IP, ticket or exception message in public metrics.
   const failureReasons=Object.create(null);
@@ -516,6 +516,39 @@ export function createLiveFanout({
       if(exhausted)counters.viewerPaceBudgetExhausted++;
     }
   }
+  // Opt-in group grace: if EVERY live response is at its hard queue cap,
+  // give an already-draining group a very short chance to make room. Stop
+  // immediately when any healthy viewer can receive the next slice. Never
+  // increase a queue, wait for a single lagging peer, or renew per slice.
+  function allViewersBlocked(row,size){
+    if(row.viewers.size<2)return false;
+    let active=0;
+    for(const viewer of row.viewers){
+      if(viewer.destroyed||viewer.writableEnded)continue;
+      active++;
+      if(viewer.writableLength+size<=maxViewerQueueBytes)return false;
+    }
+    return active>=2;
+  }
+  async function paceBlockedGroup(row,size,pace){
+    const start=performance.now();
+    const until=Math.min(pace.deadline,start+250);
+    // One short group wait per burst, sharing the existing per-feed window.
+    pace.groupUsed=true;
+    if(until<=start)return;
+    try{
+      while(!row.controller.signal.aborted&&feeds.get(row.key)===row&&allViewersBlocked(row,size)){
+        const remaining=until-performance.now();
+        if(remaining<=0)break;
+        await sleep(Math.min(10,remaining));
+      }
+    }finally{
+      const elapsed=Math.max(0,performance.now()-start);
+      row.viewerPaceWindowMs=(row.viewerPaceWindowMs||0)+elapsed;
+      row.viewerPaceWaitMs=(row.viewerPaceWaitMs||0)+elapsed;
+      counters.viewerGroupPaceWaits++;counters.viewerGroupPaceWaitMs+=elapsed;
+    }
+  }
   // Copy slices so the bootstrap cache cannot retain an oversized backing buffer.
   async function deliverBurst(row,chunk,receivedAt){
     row.lastUpstreamReadAt=receivedAt;
@@ -571,8 +604,11 @@ export function createLiveFanout({
       if(row.controller.signal.aborted||feeds.get(row.key)!==row)return queued;
       const size=Math.min(sliceBytes,chunk.length-offset);
       if(row.viewers.size===1&&row.viewers.values().next().value.writableLength+size>maxViewerQueueBytes){
-        pace??={deadline:relayViewerPaceDeadline(row,performance.now()),graceUsed:false};
+        pace??={deadline:relayViewerPaceDeadline(row,performance.now()),graceUsed:false,groupUsed:false};
         await paceSoleViewer(row,size,pace);
+      }else if(groupProgressPacing&&allViewersBlocked(row,size)&&!pace?.groupUsed){
+        pace??={deadline:relayViewerPaceDeadline(row,performance.now()),graceUsed:false,groupUsed:false};
+        await paceBlockedGroup(row,size,pace);
       }
       if(row.controller.signal.aborted||feeds.get(row.key)!==row)return queued;
       queued+=deliver(row,chunk.length<=sliceBytes?chunk:Buffer.from(chunk.subarray(offset,offset+size)),receivedAt);
@@ -1192,6 +1228,7 @@ export function createLiveFanout({
     quotaScope:'one_media_process',crossReplicaQuotaGuaranteed:false,
     sourceCollisionEvidence:liveAccountCollisionEvidence(feeds.values()),
     progressAwarePacingEnabled:progressAwarePacing,
+    groupProgressPacingEnabled:groupProgressPacing,
     experimentalRecoveryResetEnabled:experimentalResetAfterRecoveryGapMs!==null,
     cooldownFeeds:[...cooldowns.values()].filter(v=>v.retryAt>clock()).length,
     ...counters,failureReasons:{...failureReasons},
