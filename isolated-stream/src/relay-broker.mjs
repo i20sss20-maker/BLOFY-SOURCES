@@ -314,7 +314,14 @@ export function createRelayBroker({
     const onAborted=()=>controller.abort();
     req.once('aborted',onAborted);
     res.once('close',onClose);
-    let upstream;
+    let upstream,reader;
+    // Keep one cleanup path for every acquired reader, including failures
+    // before the first playable byte or before pipeline installation.
+    async function releaseDirectReader(){
+      if(!reader)return;
+      const current=reader;reader=null;
+      try{await current.cancel()}catch{}finally{try{current.releaseLock()}catch{}}
+    }
     // Recheck ownership after each async DNS/redirect step. Aborting fetch
     // is necessary, but not sufficient for an injected/noncooperative fetch.
     const directFenced=()=>draining||!runtimeLease.allows()||controller.signal.aborted||req.aborted||res.destroyed||res.writableEnded;
@@ -383,7 +390,7 @@ export function createRelayBroker({
         return res.end();
       }
       if(!upstream.body)throw new Error('relay_upstream_empty');
-      const reader=upstream.body.getReader();
+      reader=upstream.body.getReader();
       let first;
       // Some providers send HTTP 200 headers and then never send media bytes.
       // Bound this pre-playback stall without placing a timeout on a healthy
@@ -395,11 +402,11 @@ export function createRelayBroker({
         ?'relay_first_byte_timeout':'relay_upstream_read_failed')}
       finally{clearTimeout(firstByteTimer)}
       if(directFenced()){
-        try{await reader.cancel()}catch{}finally{try{reader.releaseLock()}catch{}}
+        await releaseDirectReader();
         return rejectDirectFence();
       }
       if(first.done||!inspect(first.value,mime,row.kind)){
-        await reader.cancel().catch(()=>{});
+        await releaseDirectReader();
         return failRelay(res,'relay_not_playable_media');
       }
       res.writeHead(upstream.status,permittedReturnHeaders(upstream));
@@ -437,7 +444,7 @@ export function createRelayBroker({
         }
       })());
       try{await pipeline(generator,res,{signal:controller.signal})}
-      finally{clearTimeout(resumeTimer);try{await reader.cancel()}catch{}try{reader.releaseLock()}catch{}}
+      finally{clearTimeout(resumeTimer);await releaseDirectReader();}
     }catch(error){
       const reason=String(error?.message||'');
       const transportCode=String(error?.cause?.code||error?.code||'');
@@ -457,6 +464,9 @@ export function createRelayBroker({
       req.off('aborted',onAborted);res.off('close',onClose);
       res.off('close',releaseDirectViewer);
       releaseDirectViewer();
+      // A pre-pipeline read error can leave bodyUsed=true with a locked
+      // reader. Release that lock even when body.cancel() is unavailable.
+      await releaseDirectReader();
       directControllers.delete(controller);
       controller.abort();
       if(upstream?.body&&!upstream.bodyUsed){try{await upstream.body.cancel()}catch{}}
