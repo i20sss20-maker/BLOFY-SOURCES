@@ -146,7 +146,7 @@ export function createLiveFanout({
   initialTransientRetries=0,redirectSourceOrigin='',onEvent=()=>{},
   lateJoinReplayBytes=256*1024,lateJoinReplayAgeMs=3000,reconnectDiscontinuity=false,replayEvidence=false,adaptiveFlapPacing=false,smartBootstrap=false,outputClockEvidence=false,keyframeBootstrap=false,
   maxViewerQueueBytes=2*1024*1024,acquireIngressHold=createRelayIngressHold(),
-  experimentalRemuxFactory=null,experimentalRemuxSourceScope=null,extendedRecovery=false
+  experimentalRemuxFactory=null,experimentalRemuxSourceScope=null,extendedRecovery=false,progressAwarePacing=false
 }={}){
   if(!Number.isInteger(maxFeeds)||maxFeeds<1||maxFeeds>64||
      !Number.isInteger(maxViewersPerFeed)||maxViewersPerFeed<1||maxViewersPerFeed>512||
@@ -167,6 +167,7 @@ export function createLiveFanout({
      !Number.isInteger(lateJoinReplayAgeMs)||lateJoinReplayAgeMs<100||lateJoinReplayAgeMs>15000)
     throw new Error('fanout_capacity_invalid');
   if(typeof extendedRecovery!=='boolean')throw new Error('fanout_extended_recovery_invalid');
+  if(typeof progressAwarePacing!=='boolean')throw new Error('fanout_progress_pacing_invalid');
   // Unscoped injection is lab-only. An explicitly scoped canary may keep
   // the normal global feed limit, but has just one reserved worker slot.
   const scopedRemux=experimentalRemuxSourceScope!==null;
@@ -264,7 +265,7 @@ export function createLiveFanout({
     maxInputChunkBytes:0,maxQueuedAtSlowDisconnectBytes:0,
     initialRetries:0,reconnectRecovered:0,sourceOutages:0,
     lateJoinReplays:0,lateJoinReplayBytes:0,
-    viewerPaceWaits:0,viewerPaceWaitMs:0,maxViewerPaceWaitMs:0,viewerPaceBudgetExhausted:0,staleBootstrapChunksSkipped:0,reconnectDiscontinuityMarkedPids:0,reconnectDiscontinuityInsertedPackets:0,discardedPartialTsBytes:0,adaptiveFlapBackoffs:0,bootstrapAlignmentSkipped:0,bootstrapAlignmentTrimmedBytes:0,keyframeBootstrapSelections:0,keyframeBootstrapFallbacks:0,keyframeBootstrapTrimmedBytes:0,experimentalRemuxWorkersStarted:0,experimentalRemuxFailures:0,experimentalRemuxOutputBytes:0,experimentalRemuxInputResumes:0,experimentalRemuxOutputStalls:0};
+    viewerProgressGraceWaits:0,viewerPaceWaits:0,viewerPaceWaitMs:0,maxViewerPaceWaitMs:0,viewerPaceBudgetExhausted:0,staleBootstrapChunksSkipped:0,reconnectDiscontinuityMarkedPids:0,reconnectDiscontinuityInsertedPackets:0,discardedPartialTsBytes:0,adaptiveFlapBackoffs:0,bootstrapAlignmentSkipped:0,bootstrapAlignmentTrimmedBytes:0,keyframeBootstrapSelections:0,keyframeBootstrapFallbacks:0,keyframeBootstrapTrimmedBytes:0,experimentalRemuxWorkersStarted:0,experimentalRemuxFailures:0,experimentalRemuxOutputBytes:0,experimentalRemuxInputResumes:0,experimentalRemuxOutputStalls:0};
   // Fixed allowlist of diagnostic categories. Never report upstream URL,
   // username/password, IP, ticket or exception message in public metrics.
   const failureReasons=Object.create(null);
@@ -457,12 +458,26 @@ export function createLiveFanout({
   // normal isolation. Bound waiting and retain the same strict queue cap.
   async function paceSoleViewer(row,bytes,deadline){
     const started=performance.now();
-    let exhausted=false;
+    let exhausted=false,previousViewer=null,previousQueued=null,progressAt=null,graceDeadline=null;
     try{
       while(!row.controller.signal.aborted&&feeds.get(row.key)===row&&row.viewers.size===1){
         const viewer=row.viewers.values().next().value;
-        if(viewer.destroyed||viewer.writableEnded||viewer.writableLength+bytes<=maxViewerQueueBytes)return;
-        const remaining=deadline-performance.now();
+        const queued=viewer.writableLength,now=performance.now();
+        if(viewer.destroyed||viewer.writableEnded||queued+bytes<=maxViewerQueueBytes)return;
+        if(viewer!==previousViewer){previousViewer=viewer;previousQueued=queued;progressAt=null;}
+        // No writes occur in this wait loop. A falling writableLength is
+        // local drain evidence, not proof of delivery to the final player.
+        if(previousQueued-queued>=32768){progressAt=now;previousQueued=queued;}
+        else if(queued>previousQueued)previousQueued=queued;
+        let remaining=(graceDeadline??deadline)-now;
+        if(remaining<=0&&progressAwarePacing&&graceDeadline===null&&
+           progressAt!==null&&now-progressAt<=500){
+          // One bounded grace only for a receiver demonstrably draining.
+          // Preserve the original queue cap and multi-viewer isolation;
+          // total pacing never exceeds 2.75s per existing 10s window.
+          const extra=Math.min(750,2750-(row.viewerPaceWindowMs||0)-(now-started));
+          if(extra>0){graceDeadline=now+extra;remaining=extra;counters.viewerProgressGraceWaits++;}
+        }
         if(remaining<=0){exhausted=true;return;}
         await sleep(Math.min(10,remaining));
       }
@@ -1128,6 +1143,7 @@ export function createLiveFanout({
     // must never be advertised as more upstream capacity.
     quotaScope:'one_media_process',crossReplicaQuotaGuaranteed:false,
     sourceCollisionEvidence:liveAccountCollisionEvidence(feeds.values()),
+    progressAwarePacingEnabled:progressAwarePacing,
     cooldownFeeds:[...cooldowns.values()].filter(v=>v.retryAt>clock()).length,
     ...counters,failureReasons:{...failureReasons},
     mediaLatency:{scope:'shared_ts_transport_only',decodedVideoVerified:false,
