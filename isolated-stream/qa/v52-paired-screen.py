@@ -24,18 +24,26 @@ def main():
     f=data["fanout"]
     def ints(obj,keys):
         return {k:obj.get(k) if type(obj.get(k)) is int else None for k in keys}
-    ck=("sessions","samples","boundarySamples","backwardAcross","forwardAcross","backwardWithin","forwardWithin","signalledDiscontinuities")
+    ck=("sessions","samples","boundarySamples","backwardAcross","forwardAcross","backwardWithin","forwardWithin","signalledDiscontinuities","lastBoundaryDeltaMs","maxBackwardAcrossMs","maxForwardAcrossMs")
     channels=[]
     for c in f.get("channels",[])[:64]:
         row=ints(c,("channel","viewers","sourceStarts","reconnects","maxLocalDeliveryDelayMs","lastMediaAgeMs","lastUpstreamReadAgeMs","lastRecoveryTransportGapMs"))
         row["clock"]=ints(c.get("transportClock") or {},ck)
         row["outputClock"]=ints(c.get("outputTransportClock") or {},ck)
         channels.append(row)
+    incidents=[]
+    for ev in (f.get("recentIncidents") or f.get("events") or [])[:64]:
+        if ev.get("kind") not in ("reconnecting","failed","slow_viewer_disconnect"): continue
+        item=ints(ev,("channel","at","queuedBytes","incomingBytes","lastUpstreamMediaDurationMs","maxLocalDeliveryDelayMs"))
+        item["kind"]=ev["kind"]
+        item["end"]=ints(ev.get("upstreamEnd") or {},("status","declaredBytes","receivedBytes","redirectHops"))
+        item["clock"]=ints(ev.get("transportClock") or {},ck)
+        incidents.append(item)
     instance=open("/proc/sys/kernel/random/boot_id").read().strip()+":"+str(pid)+":"+open("/proc/"+str(pid)+"/stat").read().rsplit(")",1)[1].split()[19]
     print(json.dumps({"ok":data.get("ok") is True,"capturedUnixMs":int(time.time()*1000),"instance":instance,
       "metrics":ints(f,("activeFeeds","viewers","upstreamReconnects","sourceOutages","slowViewerDisconnects","sourceReleaseStalls","maxViewerQueueBytes","maxTotalViewers","pendingSourceHandoffs")),
       "failureReasons":ints(f.get("failureReasons") or {},("fanout_upstream_ended","fanout_read_idle_timeout","other_transport")),
-      "channels":channels}))
+      "channels":channels,"incidents":incidents}))
 try: main()
 except Exception: print('{"ok":false,"error":"remote_health_unavailable"}')
 '''
@@ -71,7 +79,9 @@ def compare(before,after):
             rows.append({"channel":c["channel"],"viewersBefore":p["viewers"],"viewersAfter":c["viewers"],
                 "sourceStartsDelta":delta(p,c,"sourceStarts"),"reconnectsDelta":delta(p,c,"reconnects"),
                 "pcrBackwardAcrossDelta":delta(p["clock"],c["clock"],"backwardAcross"),
-                "maxLocalDeliveryDelayMs":c["maxLocalDeliveryDelayMs"]})
+                "maxLocalDeliveryDelayMs":c["maxLocalDeliveryDelayMs"],
+                "lastBoundaryDeltaMs":c["clock"].get("lastBoundaryDeltaMs"),
+                "maxBackwardAcrossMs":c["clock"].get("maxBackwardAcrossMs")})
         result[name]={"state":"same_process","metricsDelta":{k:delta(a["metrics"],b["metrics"],k) for k in ("upstreamReconnects","sourceOutages","slowViewerDisconnects","sourceReleaseStalls")},
             "matchingChannels":rows}
     return result
