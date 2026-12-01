@@ -517,7 +517,7 @@ export function createLiveFanout({
     }
   }
   // Opt-in group grace: if EVERY live response is at its hard queue cap,
-  // give an already-draining group a very short chance to make room. Stop
+  // give the group a very short chance to make room. Stop
   // immediately when any healthy viewer can receive the next slice. Never
   // increase a queue, wait for a single lagging peer, or renew per slice.
   function allViewersBlocked(row,size){
