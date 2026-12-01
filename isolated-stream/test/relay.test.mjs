@@ -680,3 +680,22 @@ test('empty first chunks do not reject a subsequent playable direct stream',asyn
   start(controller){controller.enqueue(new Uint8Array(0));controller.enqueue(new Uint8Array(0));controller.enqueue(bytes);controller.close();}
  }),{headers:{'content-type':'video/mp2t'}})});
 });
+
+test('relay health excludes expired capabilities without new grant issuance',async()=>{
+ const {createServer}=await import('node:http');
+ let now=100000;
+ const broker=createRelayBroker({sharedToken:shared,clock:()=>now,runtimeLeaseEnv:{},
+  allowIngress:async()=>true,lookup:async()=>[{address:'93.184.216.34',family:4}]});
+ const server=createServer((req,res)=>void broker.issue(req,res));
+ server.listen(0,'127.0.0.1');await once(server,'listening');
+ const origin='http://127.0.0.1:'+server.address().port;
+ try{
+  assert.equal((await issue(origin)).status,201);
+  assert.equal(broker.stats().activeTickets,1);
+  now+=44999;
+  assert.equal(broker.stats().activeTickets,1);
+  now++;
+  assert.equal(broker.stats().activeTickets,0);
+  assert.equal(broker.stats().security.grantsIssued,1);
+ }finally{await broker.drain();server.closeAllConnections();await new Promise(r=>server.close(r));}
+});
