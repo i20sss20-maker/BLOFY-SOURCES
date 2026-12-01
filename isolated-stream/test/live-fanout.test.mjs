@@ -2081,3 +2081,42 @@ test('V5.2 group pacing is bounded and never delays a healthy peer',{timeout:600
     }finally{clearTimeout(timer);broker.close();}
   }
 });
+
+test('smart bootstrap skips optional cache when live queue headroom is insufficient',{timeout:5000},async()=>{
+ let writer;
+ const broker=createLiveFanout({
+  smartBootstrap:true,maxViewerQueueBytes:512*1024,
+  lookup:async()=>[{address:'8.8.8.8',family:4}],
+  acquireIngressHold:async()=>({ok:true,close:async()=>true}),
+  fetchImpl:async()=>new Response(new ReadableStream({start(c){writer=c}}))
+ });
+ class Viewer extends EventEmitter{
+  headersSent=false;destroyed=false;writableEnded=false;writes=[];
+  constructor(queued){super();this.writableLength=queued}
+  writeHead(){this.headersSent=true}
+  write(bytes){this.writes.push(Buffer.from(bytes));return true}
+  destroy(){this.destroyed=true;this.emit('close')}
+  end(){this.writableEnded=true;this.emit('close')}
+ }
+ const old=new Viewer(0),fresh=new Viewer(512*1024-128*1024);
+ const valid=Buffer.alloc(188*4,0x11);
+ for(let i=0;i<valid.length;i+=188){valid[i]=0x47;valid[i+3]=0x10;}
+ const next=Buffer.from(valid);next[10]=0x33;
+ const wait=async predicate=>{
+  for(let i=0;i<200&&!predicate();i++)await new Promise(r=>setTimeout(r,5));
+  assert.ok(predicate());
+ };
+ try{
+  await broker.handle({method:'GET'},old,SOURCE);await wait(()=>writer);
+  writer.enqueue(valid);await wait(()=>old.writes.length===1);
+  await broker.handle({method:'GET'},fresh,SOURCE);
+  assert.equal(fresh.destroyed,false);assert.equal(fresh.writes.length,0);
+  assert.equal(broker.stats().bootstrapQueueBudgetSkips,1);
+  fresh.writableLength=0;
+  writer.enqueue(next);await wait(()=>fresh.writes.length===1);
+  assert.deepEqual(fresh.writes[0],next);
+  assert.deepEqual(old.writes,[valid,next]);
+  assert.equal(broker.stats().slowViewerDisconnects,0);
+  assert.equal(broker.stats().viewers,2);
+ }finally{broker.close();}
+});
