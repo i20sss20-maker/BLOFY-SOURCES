@@ -65,3 +65,19 @@ Central companion: [BLOFY-PLAYER-2.0 PR 1021](https://github.com/i20sss20-maker/
 6. Approve exact engine and central commits only after gates pass. Do not require purchase of extra services, change provider quotas, or alter customer data as part of acceptance.
 
 Development boundary: do not add further speculative clock-rewrite/drop/reset behavior or enable automatic promotion without the actual missing evidence. Remaining implementation decisions follow the measured results; the engine candidate is ready for controlled staging and acceptance, not a claim of production stability.
+
+## Post-host-acceptance hardening checkpoint
+
+The operator confirmed isolated tests on both existing hosts for package 03548fa. Those results remain valid for that immutable package only. Subsequent engineering changes have NOT been deployed or run on either host.
+
+- Lightweight authenticated health summary for central reachability, with maintenance excluded from readiness; central reader remains compatible with older engines.
+- Viewer-specific header, data and teardown error isolation; bounded abandoned channel-zap waiters, without weakening upstream release quarantine.
+- Direct-media reader cleanup on rejected initial payload/read errors; empty chunks ignored within the original first-byte deadline.
+- Local drain diagnostics require all direct requests, tickets and ingress counters; stale tickets pruned and abandoned requests do not consume new capabilities.
+- Drain completion waits for direct request cleanup; ingress acquisition is rejected after drain starts even when the optional runtime lease is disabled.
+
+Engine executable checkpoint 0654698e6169661b8aae3b6a836ed26618564fdc: CI 46632915512 and native handoff 46632915575 passed. Newer executable checkpoint adb012b179940f204be7584779f00ad71005fcfb contains the drain completion guard and regression; its CI result was not yet available when this note was written. Do not substitute the earlier artifact for the new source. Review exact-head CI and artifact once, during consolidated acceptance.
+
+Central checkpoint 1ec8daf1b6046dffa652011fe5d031964aa4fa17: activation CI 46629999513, PostgreSQL 46629999632, device administration 46629999689 and Zid 46629999566 passed. No production wiring, timer, or service restart. Reviewed actual existing readEngineProviderAccount(sourceId) implementation: authenticated account-only request, 5500 ms timeout, single attempt. It is not a stop or coverage adapter; do not turn it into all-path proof without verified coverage. Existing signed authority endpoint is separate. The missing trusted previous-owner stop and all-path coverage remain explicit blockers to automatic promotion.
+
+Decision: no further unmeasured pacing, queue, timestamp or codec changes before the final real-source/player acceptance. Preserve deployed production settings and approved capacity. All on-host and external-player tests remain deferred at the operator's request. No claim of 150 real external viewers, resolved player drift or working automatic failover.
