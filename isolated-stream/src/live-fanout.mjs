@@ -261,7 +261,8 @@ export function createLiveFanout({
       if(p)item.transportClock={samples:p.samples,boundarySamples:p.boundarySamples,
         backwardAcross:p.backwardAcross,forwardAcross:p.forwardAcross,
         backwardWithin:p.backwardWithin,forwardWithin:p.forwardWithin,
-        signalledDiscontinuities:p.signalledDiscontinuities};
+        signalledDiscontinuities:p.signalledDiscontinuities,
+        lastBoundaryDeltaMs:p.lastBoundaryDeltaMs,maxBackwardAcrossMs:p.maxBackwardAcrossMs,maxForwardAcrossMs:p.maxForwardAcrossMs};
     }
     recentEvents.unshift(item);
     if(recentEvents.length>32)recentEvents.length=32;
