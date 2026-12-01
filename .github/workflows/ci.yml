@@ -86,6 +86,27 @@ jobs:
           ffmpeg -hide_banner -encoders 2>/dev/null | grep libx265
       - run: node isolated-stream/qa/v62-decoded-media.mjs
 
+  v63-srt-loopback:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native SRT test dependencies
+        run: sudo apt-get update && sudo apt-get install -y libsrt-openssl-dev pkg-config
+      - name: Compile and run local encrypted transport test
+        run: |
+          g++ -std=c++17 -O2 -pthread isolated-stream/qa/v63-srt-loopback.cpp -o "$RUNNER_TEMP/v63-srt" $(pkg-config --cflags --libs srt)
+          timeout 20s "$RUNNER_TEMP/v63-srt"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Native supervised pipe transport
+        run: |
+          g++ -std=c++17 -O2 -pthread isolated-stream/native/srt-pipe.cpp -o "$RUNNER_TEMP/srt-pipe" $(pkg-config --cflags --libs srt)
+          timeout 25s node isolated-stream/qa/v63-srt-pipe.mjs "$RUNNER_TEMP/srt-pipe"
+          timeout 30s node isolated-stream/qa/v63-srt-origin.mjs "$RUNNER_TEMP/srt-pipe"
+          timeout 30s node isolated-stream/qa/v63-srt-edge.mjs "$RUNNER_TEMP/srt-pipe"
+
   continuity-v5-review-package:
     if: github.event_name == 'pull_request' && (github.head_ref == 'qa/stream-continuity-v5-20261130' || github.head_ref == 'qa/engine-v5-1-continuity-20261201' || github.head_ref == 'qa/engine-v5-2-pacing-isolation-20261201')
     needs: [test, synthetic-decoder-lab, isolated-stream-test, continuity-v5-real-fixtures]

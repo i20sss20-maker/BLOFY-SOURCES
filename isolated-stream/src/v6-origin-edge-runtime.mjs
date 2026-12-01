@@ -3,6 +3,7 @@ import {createOriginEdgeMediaHandler} from './origin-edge-media.mjs';
 import {createEdgeDistributor} from './edge-distributor.mjs';
 import {createV6OwnerReader} from './v6-owner-reader.mjs';
 import {createV6CatalogRegistry,v6ViewerAuthorized} from './v6-gateway-catalog.mjs';
+import {createV6SrtRuntime} from './v6-srt-runtime.mjs';
 const MEDIA=/^\/internal\/v6\/edge-media\/([A-Za-z0-9_-]{1,128})$/;
 const VIEW=/^\/internal\/v6\/viewer\/([A-Za-z0-9_-]{1,128})$/;
 const engines=['hostbrr','linode'];
@@ -11,7 +12,7 @@ const engines=['hostbrr','linode'];
 // Never derive a source URL, ownership snapshot or peer from viewer input.
 export function createV6OriginEdgeRuntime({localEngine,peerBase,incomingPeerSecret,
  outgoingPeerSecret,grantKey,ownerToken,authorizeViewer,resolveContent,broker,
- ownerFetch=fetch,edgeFetch=fetch,clock=Date.now,originOptions={},edgeOptions={},gatewayCatalog=null}={}){
+ ownerFetch=fetch,edgeFetch=fetch,clock=Date.now,originOptions={},edgeOptions={},gatewayCatalog=null,srtPilot=null}={}){
  if(!engines.includes(localEngine)||(!gatewayCatalog&&(typeof authorizeViewer!=='function'||
   typeof resolveContent!=='function'))||typeof broker?.serveAuthorizedEdge!=='function'||
   incomingPeerSecret===outgoingPeerSecret||incomingPeerSecret===ownerToken||
@@ -31,8 +32,10 @@ export function createV6OriginEdgeRuntime({localEngine,peerBase,incomingPeerSecr
  if(registry){resolveContent=registry.resolveContent;authorizeViewer=(req,content)=>v6ViewerAuthorized(req,content,{key:gatewayCatalog.viewerKey,edge:localEngine,clock});}
  const origin=createOriginEdgeMediaHandler({...originOptions,localOrigin:localEngine,
   edgeSecrets:{[peer]:incomingPeerSecret},grants,readOwner,resolveContent,broker,clock});
+ const srt=srtPilot===null?null:createV6SrtRuntime({...srtPilot,localEngine,peer,peerBase,
+  incomingPeerSecret,outgoingPeerSecret,grants,readOwner,clock});
  const edge=createEdgeDistributor({...edgeOptions,localEdge:localEngine,
-  origins:{[peer]:{base:peerBase,secret:outgoingPeerSecret}},authorizeViewer,fetchImpl:edgeFetch,
+  origins:{[peer]:{base:peerBase,secret:outgoingPeerSecret}},authorizeViewer,fetchImpl:srt?srt.edgeFetch:edgeFetch,
   getRoute:async(content,{signal}={})=>{
    const owner=await readOwner({signal});
    if(!owner||signal?.aborted||owner.engineId!==peer)return null;
@@ -44,6 +47,9 @@ export function createV6OriginEdgeRuntime({localEngine,peerBase,incomingPeerSecr
   const raw=req.url||'';
   if(!raw.startsWith('/internal/v6/'))return false;
   if(registry&&!closed&&raw==='/internal/v6/catalog-register'){void registry.register(req,res);return true;}
+  if(srt&&!closed&&/^\/internal\/v6\/srt-session\//.test(raw)){
+   void srt.handle(req,res).then(handled=>{if(!handled&&!res.writableEnded){res.writeHead(404);res.end()}}).catch(()=>res.destroy());return true;
+  }
   const media=MEDIA.exec(raw),viewer=VIEW.exec(raw);
   if(closed||(!media&&!viewer)){
    res.writeHead(closed?503:404,{'cache-control':'no-store'});res.end();return true;
@@ -55,6 +61,6 @@ export function createV6OriginEdgeRuntime({localEngine,peerBase,incomingPeerSecr
    if(res.headersSent)res.destroy();else{res.writeHead(503,{'cache-control':'no-store'});res.end()}});
   return true;
  }
- function close(){if(closed)return;closed=true;edge.close();origin.close();registry?.close()}
- return Object.freeze({handle,close,stats:()=>({localEngine,closed,origin:origin.stats(),edge:edge.stats()})});
+ function close(){if(closed)return;closed=true;edge.close();srt?.close();origin.close();registry?.close()}
+ return Object.freeze({handle,close,stats:()=>({localEngine,closed,origin:origin.stats(),edge:edge.stats(),srt:srt?.stats()??null})});
 }
