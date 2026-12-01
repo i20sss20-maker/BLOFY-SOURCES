@@ -6,9 +6,10 @@ export function createTsClockProbe(){
   let tail=Buffer.alloc(0),locked=false,previous=new Map(),current=new Map();
   let samples=0,sessions=0,backwardWithin=0,forwardWithin=0,
     backwardAcross=0,forwardAcross=0,signalled=0,boundarySamples=0;
+  let maxBackwardAcrossMs=0,maxForwardAcrossMs=0,lastBoundaryDeltaMs=null;
   function beginSession(){
     previous=current;current=new Map();
-    tail=Buffer.alloc(0);locked=false;sessions++;
+    tail=Buffer.alloc(0);locked=false;sessions++;lastBoundaryDeltaMs=null;
   }
   function packet(b,p){
     if(b[p+1]&0x80)return;
@@ -32,7 +33,14 @@ export function createTsClockProbe(){
     let delta=base-old;
     if(delta>WRAP/2)delta-=WRAP;
     if(delta< -WRAP/2)delta+=WRAP;
-    if(!inside)boundarySamples++;
+    if(!inside){
+      boundarySamples++;
+      // Clock offsets are not media age: a publisher can choose a new
+      // arbitrary PCR epoch. Report magnitude without claiming replay.
+      lastBoundaryDeltaMs=Math.round(delta/90);
+      if(delta< -180000)maxBackwardAcrossMs=Math.max(maxBackwardAcrossMs,Math.round(-delta/90));
+      if(delta>900000)maxForwardAcrossMs=Math.max(maxForwardAcrossMs,Math.round(delta/90));
+    }
     if(delta< -180000){if(inside)backwardWithin++;else backwardAcross++;}
     if(delta>900000){if(inside)forwardWithin++;else forwardAcross++;}
   }
@@ -56,6 +64,7 @@ export function createTsClockProbe(){
   function summary(){return {scope:'passive_pcr_transport_only',
     decodedVideoVerified:false,sessions,samples,boundarySamples,
     backwardWithin,forwardWithin,backwardAcross,forwardAcross,
-    signalledDiscontinuities:signalled};}
+    signalledDiscontinuities:signalled,
+    lastBoundaryDeltaMs,maxBackwardAcrossMs,maxForwardAcrossMs};}
   return {beginSession,push,summary};
 }
