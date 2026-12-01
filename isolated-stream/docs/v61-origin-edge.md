@@ -48,3 +48,12 @@ production gateway, central authority contract, stable IDs and host TLS
 configuration still require integration. Tests use synthetic data only.
 Automatic reconnect/failover and measured decoder compatibility remain later
 gates; the bootstrap is not TimeShift or a recording.
+
+## Increment 4: edge transport regression and shutdown guards
+The first 12-viewer test failed because it assumed a one-to-one mapping
+between HTTP reads and origin writes. Verify complete byte sequences with
+separate bootstrap and fresh-media markers instead. Retiring origin requests
+remain reserved until their pump and reader cleanup settle; same-content
+replacement and overall edge capacity respect those reservations. Pending
+authorizations receive an explicit 503 when the edge closes. Add shutdown
+and retirement regression cases. No production changes.

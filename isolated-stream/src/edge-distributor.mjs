@@ -36,7 +36,10 @@ export function createEdgeDistributor({localEdge,origins,getRoute,authorizeViewe
  }
  if(!peers.size||peers.size>15)throw Error('edge_distributor_config_invalid');
  const feeds=new Map();
- const admissions=new Set();
+ const admissions=new Map();
+ // Retiring origin requests count against the edge budget until their pump
+ // and reader cleanup finish. Never overlap a replacement for the same ID.
+ const retiring=new Map();
  let closed=false,viewers=0;
  const counts={originRequests:0,accepted:0,denied:0,capacityDenied:0,
   slowViewerDisconnects:0,originFailures:0};
@@ -53,7 +56,10 @@ export function createEdgeDistributor({localEdge,origins,getRoute,authorizeViewe
   if(!row.viewers.size)stop(row);
  }
  function stop(row){
-  if(feeds.get(row.content)===row)feeds.delete(row.content);
+  if(feeds.get(row.content)===row){
+   feeds.delete(row.content);
+   retiring.set(row.content,row);
+  }
   row.controller.abort();
   for(const res of [...row.viewers]){
    row.viewers.delete(res);viewers--;
@@ -84,13 +90,15 @@ export function createEdgeDistributor({localEdge,origins,getRoute,authorizeViewe
     method:'GET',redirect:'error',cache:'no-store',signal:row.controller.signal,
     headers:{authorization:'Bearer '+peer.secret,'x-blofy-edge-id':localEdge,
      'x-blofy-edge-grant':route.grant,accept:'video/mp2t'}});
-   if(response.status!==200||!/^video\/mp2t(?:\s*;|$)/i.test(response.headers.get('content-type')||'')||!response.body){
-    row.controller.abort();void response.body?.cancel().catch(()=>{});throw Error('edge_origin_invalid');
+   if(row.controller.signal.aborted||response.status!==200||!/^video\/mp2t(?:\s*;|$)/i.test(response.headers.get('content-type')||'')||!response.body){
+    row.controller.abort();
+    await response.body?.cancel().catch(()=>{});
+    throw Error('edge_origin_invalid');
    }
    reader=response.body.getReader();
    while(!row.controller.signal.aborted){
     const part=await reader.read();
-    if(part.done)break;
+    if(part.done||row.controller.signal.aborted)break;
     if(!part.value?.length)continue;
     deadline(row,idleReadMs);
     // Bound retained bootstrap even when origin returns a large chunk.
@@ -105,7 +113,8 @@ export function createEdgeDistributor({localEdge,origins,getRoute,authorizeViewe
   }catch{if(!row.controller.signal.aborted)counts.originFailures++}
   finally{
    clearTimeout(row.timer);stop(row);
-   if(reader){void reader.cancel().catch(()=>{});try{reader.releaseLock()}catch{}}
+   if(reader){try{await reader.cancel()}catch{}finally{try{reader.releaseLock()}catch{}}}
+   if(retiring.get(row.content)===row)retiring.delete(row.content);
   }
  }
  async function handle(req,res,content){
@@ -116,7 +125,7 @@ export function createEdgeDistributor({localEdge,origins,getRoute,authorizeViewe
   if(admissions.size+viewers>=maxViewers){
    counts.capacityDenied++;return fail(res,503,'edge_capacity')
   }
-  const admission=new AbortController();admissions.add(admission);
+  const admission=new AbortController();admissions.set(admission,res);
   const cancel=()=>admission.abort();
   res.once('close',cancel);
   let timer;
@@ -130,7 +139,8 @@ export function createEdgeDistributor({localEdge,origins,getRoute,authorizeViewe
    }).catch(()=>null);
    const timeout=new Promise(resolve=>{timer=setTimeout(()=>{cancel();resolve(null)},routeTimeoutMs)});
    const route=await Promise.race([work,timeout]);
-   if(gone(req,res)||closed)return;
+   if(gone(req,res))return;
+   if(closed)return fail(res,503,'edge_closed');
    if(admission.signal.aborted||!route||!peers.has(route.origin)||
       !Number.isSafeInteger(route.epoch)||route.epoch<1||
       typeof route.grant!=='string'||!route.grant.length||route.grant.length>1024){
@@ -142,8 +152,11 @@ export function createEdgeDistributor({localEdge,origins,getRoute,authorizeViewe
    if(row&&(row.origin!==route.origin||row.epoch!==route.epoch)){
     counts.denied++;return fail(res,503,'edge_generation_changed');
    }
+   if(!row&&retiring.has(content)){
+    counts.capacityDenied++;return fail(res,503,'edge_origin_release_pending');
+   }
    if(viewers>=maxViewers||row&&row.viewers.size>=maxPerFeed||
-      !row&&feeds.size>=maxFeeds){
+      !row&&feeds.size+retiring.size>=maxFeeds){
     counts.capacityDenied++;return fail(res,503,'edge_capacity')
    }
    let fresh=false;
@@ -167,10 +180,12 @@ export function createEdgeDistributor({localEdge,origins,getRoute,authorizeViewe
   }
  }
  function close(){
-  closed=true;for(const admission of admissions)admission.abort();
+  closed=true;for(const [admission,res] of admissions){
+   admission.abort();fail(res,503,'edge_closed');
+  }
   for(const row of [...feeds.values()])stop(row);
  }
  return Object.freeze({handle,close,stats:()=>({...counts,activeFeeds:feeds.size,viewers,
-  pendingAdmissions:admissions.size,bufferedBytes:[...feeds.values()].reduce((n,r)=>n+r.tailBytes,0),
+  pendingAdmissions:admissions.size,retiringFeeds:retiring.size,bufferedBytes:[...feeds.values()].reduce((n,r)=>n+r.tailBytes,0),
   providerConnectionsOpened:0,closed})});
 }
