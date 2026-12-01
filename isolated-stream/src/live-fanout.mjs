@@ -76,6 +76,15 @@ export function relayOutageDelayMs(base,attempt,channelNumber,activeFeeds,reason
   const stagger=activeFeeds>1?(channelNumber*73)%251:0;
   return Math.max(base,Math.min(8000,1000*2**Math.min(3,Math.max(0,attempt-1))+stagger));
 }
+// Count repeated short transport stalls as well as clean EOF. A long
+// healthy media session clears the streak; permanent denials never count.
+export function relayFlapStreak(previous,reason,durationMs,status){
+  if(Number.isFinite(durationMs)&&durationMs>=60000)return 0;
+  const temporary=['fanout_upstream_ended','other_transport','fanout_read_idle_timeout','relay_origin_unresolved'].includes(reason)||
+    reason==='provider_unavailable'&&(status===408||status>=500&&status<=599);
+  if(temporary&&(durationMs===null||Number.isFinite(durationMs)&&durationMs<30000))return Math.min(6,previous+1);
+  return previous;
+}
 export function relayFlapDelayMs(base,shortEnds){
   if(shortEnds<3)return base;
   return Math.max(base,Math.min(2000,250*2**Math.min(3,shortEnds-2)));
@@ -137,6 +146,44 @@ export function relayViewerPaceDeadline(row,now){
   return now+Math.max(0,2000-(row.viewerPaceWindowMs||0));
 }
 
+// One subscription per pending provider-release promise, not one retained
+// Promise.race callback per channel-zap request. A stuck release can remain
+// unresolved indefinitely; timed-out/closed viewer waiters must be removable.
+// This only cancels the local wait, never the source release fence.
+export function createPendingReleaseWaiter(){
+  const records=new WeakMap();
+  return function wait(pending,res,viewerGone,limitMs=1500){
+    if(viewerGone())return Promise.resolve(false);
+    let record=records.get(pending);
+    if(!record){
+      record={settled:null,waiters:new Set()};
+      records.set(pending,record);
+      const settle=ok=>{
+        record.settled=ok;
+        for(const notify of record.waiters)notify(ok);
+        record.waiters.clear();
+      };
+      void pending.then(()=>settle(true),()=>settle(false));
+    }
+    if(record.settled!==null)return Promise.resolve(record.settled);
+    return new Promise(resolve=>{
+      let finished=false,timer;
+      const finish=ok=>{
+        if(finished)return;
+        finished=true;clearTimeout(timer);
+        record.waiters.delete(finish);
+        res.off?.('close',onClose);
+        resolve(ok===true&&!viewerGone());
+      };
+      const onClose=()=>finish(false);
+      record.waiters.add(finish);
+      res.once?.('close',onClose);
+      timer=setTimeout(()=>finish(false),limitMs);
+      if(viewerGone())finish(false);
+    });
+  };
+}
+
 export function createLiveFanout({
   fetchImpl=fetch,lookup,maxFeeds=8,maxViewersPerFeed=128,maxTotalViewers=maxFeeds*maxViewersPerFeed,
   minViewersToStart=1,
@@ -146,7 +193,7 @@ export function createLiveFanout({
   initialTransientRetries=0,redirectSourceOrigin='',onEvent=()=>{},
   lateJoinReplayBytes=256*1024,lateJoinReplayAgeMs=3000,reconnectDiscontinuity=false,replayEvidence=false,adaptiveFlapPacing=false,smartBootstrap=false,outputClockEvidence=false,keyframeBootstrap=false,
   maxViewerQueueBytes=2*1024*1024,acquireIngressHold=createRelayIngressHold(),
-  experimentalRemuxFactory=null,experimentalRemuxSourceScope=null,extendedRecovery=false,progressAwarePacing=false
+  experimentalRemuxFactory=null,experimentalRemuxSourceScope=null,extendedRecovery=false,progressAwarePacing=false,groupProgressPacing=false,experimentalResetAfterRecoveryGapMs=null
 }={}){
   if(!Number.isInteger(maxFeeds)||maxFeeds<1||maxFeeds>64||
      !Number.isInteger(maxViewersPerFeed)||maxViewersPerFeed<1||maxViewersPerFeed>512||
@@ -167,7 +214,15 @@ export function createLiveFanout({
      !Number.isInteger(lateJoinReplayAgeMs)||lateJoinReplayAgeMs<100||lateJoinReplayAgeMs>15000)
     throw new Error('fanout_capacity_invalid');
   if(typeof extendedRecovery!=='boolean')throw new Error('fanout_extended_recovery_invalid');
-  if(typeof progressAwarePacing!=='boolean')throw new Error('fanout_progress_pacing_invalid');
+  if(typeof progressAwarePacing!=='boolean'||typeof groupProgressPacing!=='boolean')throw new Error('fanout_progress_pacing_invalid');
+  // Lab injection only: never enabled by relay-broker/environment. The
+  // measured transport gap is NOT decoded live latency. Compare this forced
+  // response reset with retained HTTP in real players before exposing a flag.
+  if(experimentalResetAfterRecoveryGapMs!==null&&(!Number.isInteger(experimentalResetAfterRecoveryGapMs)||
+      experimentalResetAfterRecoveryGapMs<100||experimentalResetAfterRecoveryGapMs>120000||
+      !reconnectOnUpstreamEnd||experimentalRemuxFactory!==null))
+    throw new Error('fanout_experimental_recovery_reset_invalid');
+  const viewerRecoveryGaps=new WeakMap();
   // Unscoped injection is lab-only. An explicitly scoped canary may keep
   // the normal global feed limit, but has just one reserved worker slot.
   const scopedRemux=experimentalRemuxSourceScope!==null;
@@ -202,6 +257,9 @@ export function createLiveFanout({
   // an ordinal per source feed (not source URL, account, token or IP).
   let feedSequence=0;
   const recentEvents=[];
+  // A busy feed can evict failures from the general 32-event ring. Keep a
+  // separate bounded incident ring, without media data or identities.
+  const recentIncidents=[];
   // Bounded, process-local measurements of transport bytes, NOT decoded video.
   const mediaLatency={startup:[],recovery:[]};
   function recordLatency(kind,since){
@@ -220,7 +278,7 @@ export function createLiveFanout({
       maxMs:values.length?values[values.length-1]:null};
   }
   function event(row,kind,reason='',details=null){
-    const knownKinds=new Set(['connected','reconnecting','recovered','failed','idle','slow_viewer_disconnect']);
+    const knownKinds=new Set(['connected','reconnecting','recovered','failed','idle','slow_viewer_disconnect','viewer_write_failed','viewer_transport_error','experimental_recovery_viewer_reset']);
     if(!knownKinds.has(kind))return;
     const item={channel:row.channelNumber,kind,at:clock()};
     if(kind==='slow_viewer_disconnect'&&details){
@@ -229,12 +287,15 @@ export function createLiveFanout({
       item.viewers=row.viewers.size;
       item.maxLocalDeliveryDelayMs=row.maxLocalDeliveryDelayMs||0;
     }
+    if(kind==='experimental_recovery_viewer_reset'&&details){
+      item.transportGapMs=details.transportGapMs;item.cumulativeTransportGapMs=details.cumulativeTransportGapMs;
+    }
     if(allowedReasons.has(reason))item.reason=reason;
     // Retain a bounded diagnostic snapshot even after a channel goes idle.
     // Only numeric transport evidence; never the source URL or viewer identity.
     if((kind==='reconnecting'||kind==='recovered'||kind==='failed')&&row.lastUpstreamEnd)
       item.upstreamEnd={...row.lastUpstreamEnd};
-    if(kind==='reconnecting'||kind==='recovered'){
+    if(kind==='reconnecting'||kind==='recovered'||kind==='failed'){
       item.sourceStarts=row.sourceStarts;
       item.reconnects=row.reconnects;
       item.lastUpstreamMediaDurationMs=row.lastUpstreamMediaDurationMs??null;
@@ -247,10 +308,15 @@ export function createLiveFanout({
       if(p)item.transportClock={samples:p.samples,boundarySamples:p.boundarySamples,
         backwardAcross:p.backwardAcross,forwardAcross:p.forwardAcross,
         backwardWithin:p.backwardWithin,forwardWithin:p.forwardWithin,
-        signalledDiscontinuities:p.signalledDiscontinuities};
+        signalledDiscontinuities:p.signalledDiscontinuities,
+        lastBoundaryDeltaMs:p.lastBoundaryDeltaMs,maxBackwardAcrossMs:p.maxBackwardAcrossMs,maxForwardAcrossMs:p.maxForwardAcrossMs,relativeProgress:p.relativeProgress};
     }
     recentEvents.unshift(item);
     if(recentEvents.length>32)recentEvents.length=32;
+    if(['reconnecting','failed','slow_viewer_disconnect','viewer_write_failed','viewer_transport_error'].includes(kind)){
+      recentIncidents.unshift(item);
+      if(recentIncidents.length>64)recentIncidents.length=64;
+    }
     // Optional structured production log sink. Only the known fixed enums
     // and an ephemeral ordinal are transmitted; never the actual source URL.
     try{onEvent({...item})}catch{}
@@ -264,8 +330,10 @@ export function createLiveFanout({
     peakViewersOnOneFeed:0,viewerLimitRejections:0,totalViewerLimitRejections:0,peakTotalViewers:0,
     maxInputChunkBytes:0,maxQueuedAtSlowDisconnectBytes:0,
     initialRetries:0,reconnectRecovered:0,sourceOutages:0,
-    lateJoinReplays:0,lateJoinReplayBytes:0,
-    viewerProgressGraceWaits:0,viewerPaceWaits:0,viewerPaceWaitMs:0,maxViewerPaceWaitMs:0,viewerPaceBudgetExhausted:0,staleBootstrapChunksSkipped:0,reconnectDiscontinuityMarkedPids:0,reconnectDiscontinuityInsertedPackets:0,discardedPartialTsBytes:0,adaptiveFlapBackoffs:0,bootstrapAlignmentSkipped:0,bootstrapAlignmentTrimmedBytes:0,keyframeBootstrapSelections:0,keyframeBootstrapFallbacks:0,keyframeBootstrapTrimmedBytes:0,experimentalRemuxWorkersStarted:0,experimentalRemuxFailures:0,experimentalRemuxOutputBytes:0,experimentalRemuxInputResumes:0,experimentalRemuxOutputStalls:0};
+    recoveryTransportGapSamples:0,maxRecoveryTransportGapMs:0,experimentalRecoveryViewerResets:0,
+    viewerWriteFailures:0,viewerTransportErrors:0,
+    lateJoinReplays:0,lateJoinReplayBytes:0,bootstrapQueueBudgetSkips:0,
+    viewerGroupPaceWaits:0,viewerGroupPaceWaitMs:0,viewerProgressGraceWaits:0,viewerPaceWaits:0,viewerPaceWaitMs:0,maxViewerPaceWaitMs:0,viewerPaceBudgetExhausted:0,staleBootstrapChunksSkipped:0,reconnectDiscontinuityMarkedPids:0,reconnectDiscontinuityInsertedPackets:0,discardedPartialTsBytes:0,adaptiveFlapBackoffs:0,bootstrapAlignmentSkipped:0,bootstrapAlignmentTrimmedBytes:0,keyframeBootstrapSelections:0,keyframeBootstrapFallbacks:0,keyframeBootstrapTrimmedBytes:0,experimentalRemuxWorkersStarted:0,experimentalRemuxFailures:0,experimentalRemuxOutputBytes:0,experimentalRemuxInputResumes:0,experimentalRemuxOutputStalls:0};
   // Fixed allowlist of diagnostic categories. Never report upstream URL,
   // username/password, IP, ticket or exception message in public metrics.
   const failureReasons=Object.create(null);
@@ -331,7 +399,7 @@ export function createLiveFanout({
     row.controller.abort();
     if(reason==='idle')event(row,'idle');
     for(const viewer of row.viewers){
-      if(!viewer.destroyed&&!viewer.writableEnded)viewer.end();
+      if(!viewer.destroyed&&!viewer.writableEnded)viewerOperation(row,viewer,()=>viewer.end());
     }
     row.viewers.clear();row.state=reason;
     row.recentChunks=[];row.recentBytes=0;
@@ -365,6 +433,19 @@ export function createLiveFanout({
     row.recentBytes+=value.length;
     pruneRecent(row,now);
   }
+  // A synchronous write failure belongs to this response, not the shared
+  // upstream. Retire only that viewer; never log arbitrary error text.
+  function viewerOperation(row,viewer,operation){
+    try{operation();return true;}
+    catch{
+      counters.viewerWriteFailures++;
+      event(row,'viewer_write_failed');
+      row.viewers.delete(viewer);
+      if(!viewer.destroyed){try{viewer.destroy()}catch{}}
+      return false;
+    }
+  }
+  function writeViewer(row,viewer,chunk){return viewerOperation(row,viewer,()=>viewer.write(chunk));}
   function replayRecent(row,viewer){
     if(row.state!=='ready'||viewer.destroyed||viewer.writableEnded)return;
     pruneRecent(row,clock());
@@ -380,15 +461,26 @@ export function createLiveFanout({
         chunks=[candidate.bytes];
       }else chunks=[aligned];
     }
+    // Bootstrap is optional, not a reason to evict a just-admitted viewer.
+    // In smart mode preflight the entire contiguous suffix before writing
+    // any of it. Reserve one live slice for the following provider output.
+    // Never truncate a suffix mid-stream to fit a queue or change old viewers.
+    if(smartBootstrap===true&&chunks.length){
+      const bytes=chunks.reduce((n,chunk)=>n+chunk.length,0);
+      if(viewer.writableLength+bytes+128*1024>maxViewerQueueBytes){
+        counters.bootstrapQueueBudgetSkips++;return;
+      }
+    }
     for(const chunk of chunks){
       if(viewer.writableLength+chunk.length>maxViewerQueueBytes){
         counters.slowViewerDisconnects++;
         counters.maxQueuedAtSlowDisconnectBytes=Math.max(counters.maxQueuedAtSlowDisconnectBytes,viewer.writableLength);
         event(row,'slow_viewer_disconnect','',{queuedBytes:viewer.writableLength,incomingBytes:chunk.length});
-        if(!viewer.destroyed)viewer.destroy();
+        row.viewers.delete(viewer);
+        if(!viewer.destroyed){try{viewer.destroy()}catch{}}
         return;
       }
-      viewer.write(chunk);
+      if(!writeViewer(row,viewer,chunk))return;
       counters.viewerBytesQueued+=chunk.length;
       counters.lateJoinReplayBytes+=chunk.length;
     }
@@ -437,12 +529,12 @@ export function createLiveFanout({
         counters.maxQueuedAtSlowDisconnectBytes=Math.max(counters.maxQueuedAtSlowDisconnectBytes,viewer.writableLength);
         event(row,'slow_viewer_disconnect','',{queuedBytes:viewer.writableLength,incomingBytes:chunk.length});
         row.viewers.delete(viewer);
-        if(!viewer.destroyed)viewer.destroy();
+        if(!viewer.destroyed){try{viewer.destroy()}catch{}}
         continue;
       }
       // write() returning false only signals backpressure, not a dropped
       // client. Retain the connection while its bounded queue drains.
-      viewer.write(chunk);
+      if(!writeViewer(row,viewer,chunk))continue;
       counters.viewerBytesQueued+=chunk.length;
       queued+=chunk.length;
     }
@@ -456,9 +548,9 @@ export function createLiveFanout({
   // reader instead of killing a healthy decoder during a short startup burst.
   // Never slow healthy peers: as soon as another live viewer joins, resume
   // normal isolation. Bound waiting and retain the same strict queue cap.
-  async function paceSoleViewer(row,bytes,deadline){
+  async function paceSoleViewer(row,bytes,pace){
     const started=performance.now();
-    let exhausted=false,previousViewer=null,previousQueued=null,progressAt=null,graceDeadline=null;
+    let exhausted=false,previousViewer=null,previousQueued=null,progressAt=null;
     try{
       while(!row.controller.signal.aborted&&feeds.get(row.key)===row&&row.viewers.size===1){
         const viewer=row.viewers.values().next().value;
@@ -469,14 +561,19 @@ export function createLiveFanout({
         // local drain evidence, not proof of delivery to the final player.
         if(previousQueued-queued>=32768){progressAt=now;previousQueued=queued;}
         else if(queued>previousQueued)previousQueued=queued;
-        let remaining=(graceDeadline??deadline)-now;
-        if(remaining<=0&&progressAwarePacing&&graceDeadline===null&&
+        let remaining=pace.deadline-now;
+        if(remaining<=0&&progressAwarePacing&&!pace.graceUsed&&
            progressAt!==null&&now-progressAt<=500){
           // One bounded grace only for a receiver demonstrably draining.
           // Preserve the original queue cap and multi-viewer isolation;
           // total pacing never exceeds 2.75s per existing 10s window.
           const extra=Math.min(750,2750-(row.viewerPaceWindowMs||0)-(now-started));
-          if(extra>0){graceDeadline=now+extra;remaining=extra;counters.viewerProgressGraceWaits++;}
+          if(extra>0){
+            // Share the single grace across every slice in this burst. A
+            // second slice must neither lose the remaining grace nor renew it.
+            pace.graceUsed=true;pace.deadline=now+extra;remaining=extra;
+            counters.viewerProgressGraceWaits++;
+          }
         }
         if(remaining<=0){exhausted=true;return;}
         await sleep(Math.min(10,remaining));
@@ -491,13 +588,46 @@ export function createLiveFanout({
       if(exhausted)counters.viewerPaceBudgetExhausted++;
     }
   }
+  // Opt-in group grace: if EVERY live response is at its hard queue cap,
+  // give the group a very short chance to make room. Stop
+  // immediately when any healthy viewer can receive the next slice. Never
+  // increase a queue, wait for a single lagging peer, or renew per slice.
+  function allViewersBlocked(row,size){
+    if(row.viewers.size<2)return false;
+    let active=0;
+    for(const viewer of row.viewers){
+      if(viewer.destroyed||viewer.writableEnded)continue;
+      active++;
+      if(viewer.writableLength+size<=maxViewerQueueBytes)return false;
+    }
+    return active>=2;
+  }
+  async function paceBlockedGroup(row,size,pace){
+    const start=performance.now();
+    const until=Math.min(pace.deadline,start+250);
+    // One short group wait per burst, sharing the existing per-feed window.
+    pace.groupUsed=true;
+    if(until<=start)return;
+    try{
+      while(!row.controller.signal.aborted&&feeds.get(row.key)===row&&allViewersBlocked(row,size)){
+        const remaining=until-performance.now();
+        if(remaining<=0)break;
+        await sleep(Math.min(10,remaining));
+      }
+    }finally{
+      const elapsed=Math.max(0,performance.now()-start);
+      row.viewerPaceWindowMs=(row.viewerPaceWindowMs||0)+elapsed;
+      row.viewerPaceWaitMs=(row.viewerPaceWaitMs||0)+elapsed;
+      counters.viewerGroupPaceWaits++;counters.viewerGroupPaceWaitMs+=elapsed;
+    }
+  }
   // Copy slices so the bootstrap cache cannot retain an oversized backing buffer.
   async function deliverBurst(row,chunk,receivedAt){
     row.lastUpstreamReadAt=receivedAt;
     counters.maxInputChunkBytes=Math.max(counters.maxInputChunkBytes,chunk.length);
     counters.sourceBytesReceived+=chunk.length;
     // Observe the original source clock, before optional discontinuity signalling.
-    if(row.clockProbe){try{row.clockProbe.push(chunk)}catch{row.clockProbe=null}}
+    if(row.clockProbe){try{row.clockProbe.push(chunk,performance.now())}catch{row.clockProbe=null}}
     if(row.replayProbe){try{row.replayProbe.push(chunk)}catch{row.replayProbe=null}}
     if(row.discontinuity){
       const before=row.discontinuity.summary();
@@ -537,17 +667,20 @@ export function createLiveFanout({
   async function deliverOutputBurst(row,chunk,receivedAt){
     // Probe the post-adapter transport separately from the raw source.
     // This is not a decoded-video or client-delivery verification.
-    if(row.outputClockProbe){try{row.outputClockProbe.push(chunk)}catch{row.outputClockProbe=null}}
+    if(row.outputClockProbe){try{row.outputClockProbe.push(chunk,performance.now())}catch{row.outputClockProbe=null}}
     const sliceBytes=128*1024;
     // Share one pacing budget across an entire upstream chunk. Previously
     // every slice could wait another two seconds, delaying the live reader.
-    let paceDeadline=null,queued=0;
+    let pace=null,queued=0;
     for(let offset=0;offset<chunk.length;offset+=sliceBytes){
       if(row.controller.signal.aborted||feeds.get(row.key)!==row)return queued;
       const size=Math.min(sliceBytes,chunk.length-offset);
       if(row.viewers.size===1&&row.viewers.values().next().value.writableLength+size>maxViewerQueueBytes){
-        paceDeadline??=relayViewerPaceDeadline(row,performance.now());
-        await paceSoleViewer(row,size,paceDeadline);
+        pace??={deadline:relayViewerPaceDeadline(row,performance.now()),graceUsed:false,groupUsed:false};
+        await paceSoleViewer(row,size,pace);
+      }else if(groupProgressPacing&&allViewersBlocked(row,size)&&!pace?.groupUsed){
+        pace??={deadline:relayViewerPaceDeadline(row,performance.now()),graceUsed:false,groupUsed:false};
+        await paceBlockedGroup(row,size,pace);
       }
       if(row.controller.signal.aborted||feeds.get(row.key)!==row)return queued;
       queued+=deliver(row,chunk.length<=sliceBytes?chunk:Buffer.from(chunk.subarray(offset,offset+size)),receivedAt);
@@ -630,7 +763,7 @@ export function createLiveFanout({
     try{
       try{hold=await acquireIngressHold()}catch{}
       if(!hold?.ok){
-        for(const viewer of row.viewers){if(!viewer.headersSent&&!viewer.destroyed&&!viewer.writableEnded){viewer.writeHead(503,{'retry-after':'3','cache-control':'no-store'});viewer.end('fanout_ingress_unavailable')}}
+        for(const viewer of row.viewers){if(!viewer.headersSent&&!viewer.destroyed&&!viewer.writableEnded){viewerOperation(row,viewer,()=>{viewer.writeHead(503,{'retry-after':'3','cache-control':'no-store'});viewer.end('fanout_ingress_unavailable')})}}
         return;
       }
       if(experimentalRemuxFactory!==null&&(!scopedRemux||row.licensedSourceId===remuxScope)){
@@ -640,8 +773,8 @@ export function createLiveFanout({
         if(scopedRemux&&scopedWorkerReserved){
           for(const viewer of row.viewers){
             if(!viewer.headersSent&&!viewer.destroyed&&!viewer.writableEnded){
-              viewer.writeHead(503,{'retry-after':'3','cache-control':'no-store'});
-              viewer.end('fanout_remux_canary_busy');
+              viewerOperation(row,viewer,()=>{viewer.writeHead(503,{'retry-after':'3','cache-control':'no-store'});
+              viewer.end('fanout_remux_canary_busy');});
             }
           }
           return;
@@ -793,6 +926,28 @@ export function createLiveFanout({
           // TS program/codec after reconnect.
           row.recentChunks=[];row.recentBytes=0;
           const previousDeliveryAt=row.lastMediaAt;
+          if(reopening&&previousDeliveryAt!==null){
+            const gap=clock()-previousDeliveryAt;
+            if(Number.isFinite(gap)&&gap>=0){
+              counters.recoveryTransportGapSamples++;
+              counters.maxRecoveryTransportGapMs=Math.max(counters.maxRecoveryTransportGapMs,gap);
+              row.lastRecoveryTransportGapMs=gap;
+              // Only reset viewers already receiving the retired session.
+              // Never drop arbitrary TS bytes or open another provider GET.
+              if(experimentalResetAfterRecoveryGapMs!==null){
+                for(const viewer of [...row.viewers]){
+                  const v=viewerRecoveryGaps.get(viewer);
+                  if(!v||v.joinedAt>previousDeliveryAt||!viewer.headersSent||viewer.destroyed||viewer.writableEnded)continue;
+                  v.gapMs=Math.min(Number.MAX_SAFE_INTEGER,v.gapMs+gap);
+                  if(v.gapMs>=experimentalResetAfterRecoveryGapMs){
+                    counters.experimentalRecoveryViewerResets++;
+                    event(row,'experimental_recovery_viewer_reset','',{transportGapMs:gap,cumulativeTransportGapMs:v.gapMs});
+                    row.viewers.delete(viewer);try{viewer.destroy()}catch{}
+                  }
+                }
+              }
+            }
+          }
           if(row.sourceStarts===1)event(row,'connected');
           // Viewers retain their HTTP response during a permitted sequential
           // upstream reconnect, preventing an automatic full-screen exit.
@@ -801,10 +956,11 @@ export function createLiveFanout({
           // A single initial packet does not prove the provider is healthy.
           // Preserve exponential cool-down across short 1-2s flap loops.
           for(const viewer of row.viewers){
-            if(!viewer.headersSent)viewer.writeHead(200,{
+            if(viewer.destroyed||viewer.writableEnded){row.viewers.delete(viewer);continue;}
+            if(!viewer.headersSent)viewerOperation(row,viewer,()=>viewer.writeHead(200,{
               'content-type':'video/mp2t','cache-control':'no-store',
               'referrer-policy':'no-referrer','x-frame-options':'DENY',
-              'x-content-type-options':'nosniff'});
+              'x-content-type-options':'nosniff'}));
           }
           // A split first TS packet may be buffered by the adapter. Do not
           // report recovery until actual media was queued for a viewer.
@@ -889,11 +1045,13 @@ export function createLiveFanout({
               event(row,'failed',reason);
             }
             for(const viewer of row.viewers){
-              if(!viewer.headersSent){
-                viewer.writeHead(502,{'content-type':'application/json',
-                  'cache-control':'no-store'});
-                viewer.end('{"ok":false,"code":"fanout_source_unavailable"}');
-              }else if(!viewer.destroyed)viewer.end();
+              if(viewer.destroyed||viewer.writableEnded)continue;
+              viewerOperation(row,viewer,()=>{
+                if(!viewer.headersSent){
+                  viewer.writeHead(502,{'content-type':'application/json','cache-control':'no-store'});
+                  viewer.end('{"ok":false,"code":"fanout_source_unavailable"}');
+                }else viewer.end();
+              });
             }
           }
         }finally{
@@ -922,9 +1080,7 @@ export function createLiveFanout({
         const retryNumber=(everDelivered||everInputAccepted)?failedAttempts:initialFailures;
         let delay=relayRetryDelayMs(retryNumber,row.channelNumber,feeds.size,row.lastFailureReason,row.lastUpstreamMediaDurationMs);
         if(adaptiveFlapPacing===true&&(everDelivered||everInputAccepted)){
-          const duration=row.lastUpstreamMediaDurationMs;
-          if(duration!==null&&duration>=60000)shortEnds=0;
-          else if(row.lastFailureReason==='fanout_upstream_ended'&&duration!==null&&duration<30000)shortEnds=Math.min(6,shortEnds+1);
+          shortEnds=relayFlapStreak(shortEnds,row.lastFailureReason,row.lastUpstreamMediaDurationMs,row.lastUpstreamEnd?.status);
           const paced=relayFlapDelayMs(delay,shortEnds);
           if(paced>delay)counters.adaptiveFlapBackoffs++;
           delay=paced;
@@ -960,6 +1116,7 @@ export function createLiveFanout({
       closeFeed(row.key,'closed',row);
     }
   }
+  const waitForPendingRelease=createPendingReleaseWaiter();
   async function handle(req,res,sourceUrl,{allowProviderCdn=false,
     licensedSourceId=null,providerMaxConcurrentFeeds=null}={}){
     if(rejectDuringDrain(res))return;
@@ -1020,14 +1177,9 @@ export function createLiveFanout({
       const pending=pendingSourceReleases.get(sourceScope);
       if(pending){
         counters.sourceHandoffWaits++;
-        let timer;
-        const completed=await Promise.race([
-          pending.then(()=>true),
-          new Promise(resolve=>{timer=setTimeout(()=>resolve(false),1500);})
-        ]);
-        if(timer)clearTimeout(timer);
+        const completed=await waitForPendingRelease(pending,res,viewerGone);
         if(viewerGone()){counters.abandonedViewerRequests++;return;}
-    if(rejectDuringDrain(res))return;
+        if(rejectDuringDrain(res))return;
         // A concurrent eviction can add another release while we wait.
         if(!completed||(pendingSourceReleases.has(sourceScope)&&pendingSourceReleases.get(sourceScope)!==pending)){
           res.writeHead(503,{'retry-after':'1','cache-control':'no-store',
@@ -1109,6 +1261,7 @@ export function createLiveFanout({
     }
     if(row.idleTimer){clearTimeout(row.idleTimer);row.idleTimer=null;}
     row.viewers.add(res);
+    if(experimentalResetAfterRecoveryGapMs!==null)viewerRecoveryGaps.set(res,{joinedAt:clock(),gapMs:0});
     counters.viewersAccepted++;
     counters.peakTotalViewers=Math.max(counters.peakTotalViewers,totalViewers+1);
     counters.peakViewersOnOneFeed=Math.max(counters.peakViewersOnOneFeed,row.viewers.size);
@@ -1119,12 +1272,22 @@ export function createLiveFanout({
         row.idleTimer.unref?.();
       }
     };
+    // ServerResponse may emit an asynchronous socket/write error after a
+    // successful write(). Keep it local to this response, including while
+    // the source is waiting for data. Repeated errors remain harmless.
+    res.on('error',()=>{
+      if(row.viewers.has(res)){
+        counters.viewerTransportErrors++;
+        event(row,'viewer_transport_error');
+        onClose();
+      }
+      if(!res.destroyed){try{res.destroy()}catch{}}
+    });
     res.once('close',onClose);
     if(row.state==='ready'){
-      res.writeHead(200,{'content-type':'video/mp2t','cache-control':'no-store',
+      if(viewerOperation(row,res,()=>res.writeHead(200,{'content-type':'video/mp2t','cache-control':'no-store',
         'referrer-policy':'no-referrer','x-frame-options':'DENY',
-        'x-content-type-options':'nosniff'});
-      replayRecent(row,res);
+        'x-content-type-options':'nosniff'})))replayRecent(row,res);
     }
     if(row.state==='starting'&&!row.pumpStarted&&
       row.viewers.size>=minViewersToStart){
@@ -1144,12 +1307,14 @@ export function createLiveFanout({
     quotaScope:'one_media_process',crossReplicaQuotaGuaranteed:false,
     sourceCollisionEvidence:liveAccountCollisionEvidence(feeds.values()),
     progressAwarePacingEnabled:progressAwarePacing,
+    groupProgressPacingEnabled:groupProgressPacing,
+    experimentalRecoveryResetEnabled:experimentalResetAfterRecoveryGapMs!==null,
     cooldownFeeds:[...cooldowns.values()].filter(v=>v.retryAt>clock()).length,
     ...counters,failureReasons:{...failureReasons},
     mediaLatency:{scope:'shared_ts_transport_only',decodedVideoVerified:false,
       windowMs:3600000,maxSamplesPerKind:64,
       admissionToFirstBytes:latencySummary('startup'),lastBytesToRecoveredBytes:latencySummary('recovery')},
-    // Up to maxFeeds (64) active sources and only 32 recent incidents:
+    // Up to maxFeeds (64) active sources, 32 general events and 64 fault events:
     // no URLs, credentials, subscriber identifiers or IP addresses.
     channels:[...feeds.values()].map(row=>({
       channel:row.channelNumber,state:row.state,viewers:row.viewers.size,
@@ -1158,6 +1323,7 @@ export function createLiveFanout({
       lastUpstreamEnd:row.lastUpstreamEnd?{...row.lastUpstreamEnd}:null,
       lastUpstreamMediaDurationMs:row.lastUpstreamMediaDurationMs??null,
       lastRetryDelayMs:row.lastRetryDelayMs??null,
+      lastRecoveryTransportGapMs:row.lastRecoveryTransportGapMs??null,
       viewerPaceWaitMs:Math.round(row.viewerPaceWaitMs||0),
       maxLocalDeliveryDelayMs:row.maxLocalDeliveryDelayMs||0,
       lastUpstreamReadAgeMs:row.lastUpstreamReadAt==null?null:Math.max(0,clock()-row.lastUpstreamReadAt),
@@ -1172,6 +1338,7 @@ export function createLiveFanout({
         hasAudioStream:false,decodedAudio:false}
     })),
     events:recentEvents.map(item=>({...item})),
+    recentIncidents:recentIncidents.map(item=>({...item})),
     maxFeeds,maxViewersPerFeed,maxTotalViewers,maxViewerQueueBytes,
     pendingSourceHandoffs:pendingSourceReleases.size,
     lateJoinReplayLimitBytes:lateJoinReplayBytes,

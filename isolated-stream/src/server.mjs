@@ -281,11 +281,25 @@ export function createStreamServer({
     if(url.pathname==='/internal/relay-health'&&req.method==='GET'){
       if(!relayBroker.enabled||!authorized(req.headers.authorization,relaySharedToken))
         return safeResponse(res,401,{ok:false,code:'relay_not_authorized'});
-      const f=relayBroker.stats().fanout;
+      // Keep routine authenticated reachability checks independent of the
+      // size of incident history and per-channel telemetry. The existing
+      // detailed endpoint remains available to the on-demand operator tools.
+      if(url.searchParams.get('detail')==='summary'){
+        return safeResponse(res,200,{ok:true,service:'BLOFY-STREAM',
+          role:'media_plane',relayReady:!retired&&!maintenance,
+          customerTrafficEnabled:false,detail:'summary'});
+      }
+      const snapshot=relayBroker.stats(),f=snapshot.fanout;
       return safeResponse(res,200,{ok:true,service:'BLOFY-STREAM',
         role:'media_plane',relayReady:!retired,customerTrafficEnabled:false,
-        sharedLiveConfigured:relayBroker.stats().sharedLiveEnabled,
-        activeDirectMediaClients:relayBroker.stats().activeDirectMediaClients,
+        sharedLiveConfigured:snapshot.sharedLiveEnabled,
+        activeDirectMediaClients:snapshot.activeDirectMediaClients,
+        activeDirectRequests:snapshot.activeDirectRequests,
+        draining:snapshot.draining,
+        runtimeLease:snapshot.runtimeLease,
+        pendingIngressHolds:snapshot.pendingIngressHolds,
+        unconfirmedIngressReleases:snapshot.unconfirmedIngressReleases,
+        activeTickets:snapshot.activeTickets,
         // Aggregate counters ONLY. Source URL, ticket, provider identity,
         // subscriber IP and secrets are not disclosed by this endpoint.
         fanout:{activeFeeds:f.activeFeeds,viewers:f.viewers,
@@ -303,7 +317,24 @@ export function createStreamServer({
           // Authenticated aggregate timings only; null without observations.
           mediaLatency:f.mediaLatency,
           pendingSourceHandoffs:f.pendingSourceHandoffs,
-          bufferedBootstrapBytes:f.bufferedBootstrapBytes}});
+          bufferedBootstrapBytes:f.bufferedBootstrapBytes,
+          maxViewerQueueBytes:f.maxViewerQueueBytes,
+          sourceReleaseStalls:f.sourceReleaseStalls,
+          viewerWriteFailures:f.viewerWriteFailures,
+          viewerTransportErrors:f.viewerTransportErrors,
+          bootstrapQueueBudgetSkips:f.bootstrapQueueBudgetSkips,
+          viewerGroupPaceWaits:f.viewerGroupPaceWaits,
+          viewerGroupPaceWaitMs:f.viewerGroupPaceWaitMs,
+          failureReasons:f.failureReasons,
+          // The broker builds these from bounded numeric/enumerated transport
+          // evidence. Do not serialize row objects, URLs or subscriber IDs.
+          channels:f.channels.slice(0,64).map(c=>({channel:c.channel,state:c.state,
+            viewers:c.viewers,sourceStarts:c.sourceStarts,reconnects:c.reconnects,
+            maxLocalDeliveryDelayMs:c.maxLocalDeliveryDelayMs,lastMediaAgeMs:c.lastMediaAgeMs,
+            lastUpstreamReadAgeMs:c.lastUpstreamReadAgeMs,lastRecoveryTransportGapMs:c.lastRecoveryTransportGapMs,
+            transportClock:c.transportClock,outputTransportClock:c.outputTransportClock,
+            lastFailureReason:c.lastFailureReason,lastUpstreamEnd:c.lastUpstreamEnd})),
+          events:f.events.slice(0,32),recentIncidents:f.recentIncidents.slice(0,64)}});
     }
     if(url.pathname==='/internal/relay-grants')
       return void relayBroker.issue(req,res);
@@ -536,13 +567,16 @@ if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href){
       const snapshot=service.relayStats();
       if(snapshot?.sharedLiveEnabled!==true||
          process.env.BLOFY_STREAM_IDLE_FANOUT_RECOVERY_DISABLED==='1')return;
+      // Count direct requests before admission and until hold cleanup, not
+      // just GET responses currently carrying media. Never restart while
+      // an unrelated HEAD or download is awaiting its provider response.
       const decision=verifyStaleRelease(snapshot.fanout,
-        snapshot.activeDirectMediaClients);
+        snapshot.activeDirectRequests);
       if(!decision.restart)return;
       console.error('BLOFY_STREAM_LICENSED_SOURCE_RELEASE_RECOVERY',JSON.stringify({
         code:'orphaned_provider_release_requires_process_socket_close',
         pendingSourceHandoffs:snapshot.fanout.pendingSourceHandoffs,
-        activeFeeds:0,viewers:0,activeDirectMediaClients:0,
+        activeFeeds:0,viewers:0,activeDirectMediaClients:0,activeDirectRequests:0,
         reason:'only_after_15s_with_zero_customers',
         customerConnectionsInterrupted:false,
         providerQuotaBypassed:false

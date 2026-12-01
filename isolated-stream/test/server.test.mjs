@@ -75,6 +75,20 @@ test('relay health provides bounded transport latency only to authenticated inte
   assert.equal(body.customerTrafficEnabled,false);
   assert.equal(body.fanout.pendingSourceHandoffs,0);
   assert.equal(body.fanout.bufferedBootstrapBytes,0);
+  assert.equal(body.pendingIngressHolds,0);
+  assert.equal(body.unconfirmedIngressReleases,0);
+  assert.equal(body.activeTickets,0);
+  assert.equal(typeof body.runtimeLease.enabled,'boolean');
+  assert.equal(body.fanout.viewerWriteFailures,0);
+  assert.equal(body.fanout.viewerTransportErrors,0);
+  assert.equal(body.fanout.bootstrapQueueBudgetSkips,0);
+  assert.equal(body.fanout.viewerGroupPaceWaits,0);
+  assert.ok(body.fanout.maxViewerQueueBytes>=512*1024);
+  assert.deepEqual(body.fanout.channels,[]);
+  assert.deepEqual(body.fanout.events,[]);
+  assert.deepEqual(body.fanout.recentIncidents,[]);
+  assert.deepEqual(body.fanout.failureReasons,{});
+
   const timings=body.fanout.mediaLatency;
   assert.equal(timings.scope,'shared_ts_transport_only');
   assert.equal(timings.decodedVideoVerified,false);
@@ -84,4 +98,19 @@ test('relay health provides bounded transport latency only to authenticated inte
   assert.deepEqual(timings.lastBytesToRecoveredBytes,{samples:0,p50Ms:null,p95Ms:null,maxMs:null});
   assert.equal(JSON.stringify(body).includes(token),false);
  },{relaySharedToken:token,sharedLiveEnabled:true});
+});
+
+test('compact relay health is authenticated and does not expose detailed diagnostics',async()=>{
+ const token='synthetic-test-relay-token-0123456789abcdef';
+ for(const maintenance of [false,true]){
+  await withApp(async url=>{
+   const path=url+'/internal/relay-health?detail=summary';
+   assert.equal((await fetch(path)).status,401);
+   const response=await fetch(path,{headers:{authorization:'Bearer '+token}});
+   assert.equal(response.status,200);
+   assert.equal(response.headers.get('cache-control'),'no-store');
+   assert.deepEqual(await response.json(),{ok:true,service:'BLOFY-STREAM',
+    role:'media_plane',relayReady:!maintenance,customerTrafficEnabled:false,detail:'summary'});
+  },{relaySharedToken:token,sharedLiveEnabled:true,maintenance,retired:false});
+ }
 });

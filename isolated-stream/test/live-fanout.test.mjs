@@ -4,7 +4,7 @@ import http from 'node:http';
 import {once,EventEmitter} from 'node:events';
 import {PassThrough} from 'node:stream';
 import {createRelayBroker,relayViewerQueueLimit} from '../src/relay-broker.mjs';
-import {createLiveFanout,relayRetryDelayMs,relayOutageDelayMs,liveAccountCollisionEvidence,relayViewerPaceDeadline,relayFlapDelayMs,alignedTsBootstrap,keyframeBootstrapSuffix} from '../src/live-fanout.mjs';
+import {createLiveFanout,relayRetryDelayMs,relayOutageDelayMs,liveAccountCollisionEvidence,relayViewerPaceDeadline,relayFlapDelayMs,relayFlapStreak,alignedTsBootstrap,keyframeBootstrapSuffix} from '../src/live-fanout.mjs';
 
 test('concurrent feed retries are staggered and remain bounded',()=>{
   assert.equal(relayRetryDelayMs(1,1,1),250);
@@ -1900,4 +1900,380 @@ test('opt-in drain grace saves a progressing sole viewer but does not extend a s
       assert.ok(stats.viewerPaceWaitMs<2900);
     }finally{broker.close()}
   }
+});
+
+
+test('V5.2 one progress grace survives multiple slices of the same burst',{timeout:6500},async()=>{
+  let writer;
+  const upstream=new ReadableStream({start(c){writer=c}});
+  const broker=createLiveFanout({
+    lookup:async()=>[{address:'8.8.8.8',family:4}],
+    acquireIngressHold:async()=>({ok:true,close:async()=>true}),
+    maxViewerQueueBytes:512*1024,progressAwarePacing:true,
+    fetchImpl:async()=>new Response(upstream)
+  });
+  class Viewer extends EventEmitter{
+    headersSent=false;destroyed=false;writableEnded=false;writes=0;firstAt=null;
+    writeHead(){this.headersSent=true}
+    get writableLength(){
+      this.firstAt??=performance.now();
+      const elapsed=performance.now()-this.firstAt;
+      if(this.writes===0)return elapsed>=2200?380*1024:elapsed>=1700?480*1024:512*1024;
+      return elapsed>=2450?0:512*1024;
+    }
+    write(){this.writes++;return true}
+    destroy(){this.destroyed=true;this.emit('close')}
+    end(){this.writableEnded=true;this.emit('close')}
+  }
+  const viewer=new Viewer();
+  try{
+    await broker.handle({method:'GET'},viewer,SOURCE);
+    // packet contains three TS packets (564 bytes). Use exactly two
+    // output slices; the second must use the remaining original grace.
+    const burst=Buffer.concat(Array.from({length:333},()=>packet));
+    assert.ok(burst.length>128*1024&&burst.length<=256*1024);
+    writer.enqueue(burst);
+    const until=performance.now()+3500;
+    while(viewer.writes<2&&!viewer.destroyed&&performance.now()<until)
+      await new Promise(r=>setTimeout(r,20));
+    assert.equal(viewer.writes,2);
+    assert.equal(viewer.destroyed,false);
+    const stats=broker.stats();
+    assert.equal(stats.viewerProgressGraceWaits,1);
+    assert.equal(stats.slowViewerDisconnects,0);
+    assert.ok(stats.viewerPaceWaitMs<2900);
+  }finally{broker.close()}
+});
+
+
+test('V5.2 lab compares retained HTTP with response reset after measured transport gap',{timeout:12000},async()=>{
+  for(const reset of [null,5000]){
+    let calls=0,now=1000,writer;
+    const restored=Buffer.from(packet);restored[10]=0x55;
+    await service(async(base,broker)=>{
+      const response=await fetch(base+'/live',{signal:AbortSignal.timeout(5000)});
+      const reader=response.body.getReader();
+      try{
+        assert.deepEqual(Buffer.from((await reader.read()).value),packet);
+        writer.close();
+        if(reset===null){
+          assert.deepEqual(Buffer.from((await reader.read()).value),restored);
+          assert.equal(broker.stats().experimentalRecoveryViewerResets,0);
+        }else{
+          // The old HTTP response must not carry the new source session.
+          // A real external player may or may not reconnect automatically.
+          const result=await reader.read().then(x=>({done:x.done}),()=>({done:true}));
+          assert.equal(result.done,true);
+          const next=await fetch(base+'/live',{signal:AbortSignal.timeout(5000)});
+          const fresh=next.body.getReader();
+          try{
+            assert.deepEqual(Buffer.from((await fresh.read()).value),restored);
+            assert.equal(broker.stats().experimentalRecoveryViewerResets,1);
+            assert.equal(broker.stats().viewers,1);
+          }finally{await fresh.cancel();}
+        }
+        const stats=broker.stats();
+        assert.equal(calls,2);
+        assert.equal(stats.recoveryTransportGapSamples,1);
+        assert.equal(stats.maxRecoveryTransportGapMs,6000);
+        assert.equal(stats.experimentalRecoveryResetEnabled,reset!==null);
+      }finally{await reader.cancel().catch(()=>{});}
+    },{clock:()=>now,reconnectOnUpstreamEnd:true,experimentalResetAfterRecoveryGapMs:reset,
+      acquireIngressHold:async()=>({ok:true,close:async()=>true}),
+      fetchImpl:async()=>{
+        calls++;
+        if(calls===1)return new Response(new ReadableStream({start(c){writer=c;c.enqueue(packet)}}));
+        now=7000;
+        return new Response(new ReadableStream({start(c){c.enqueue(restored)}}));
+      }});
+  }
+});
+test('V5.2 recovery reset experiment is disabled by default and rejects unsafe configurations',()=>{
+  assert.throws(()=>createLiveFanout({experimentalResetAfterRecoveryGapMs:5000}),/fanout_experimental_recovery_reset_invalid/);
+  assert.throws(()=>createLiveFanout({reconnectOnUpstreamEnd:true,experimentalResetAfterRecoveryGapMs:99}),/fanout_experimental_recovery_reset_invalid/);
+  assert.throws(()=>createLiveFanout({reconnectOnUpstreamEnd:true,experimentalResetAfterRecoveryGapMs:5000,experimentalRemuxFactory:()=>{}}),/fanout_experimental_recovery_reset_invalid/);
+  const broker=createLiveFanout();
+  try{assert.equal(broker.stats().experimentalRecoveryResetEnabled,false);}finally{broker.close();}
+});
+
+test('V5.2 fault ring survives ordinary connection churn and remains bounded',{timeout:20000},async()=>{
+ let now=1000,calls=0;
+ await service(async(base,broker)=>{
+   for(let i=0;i<70;i++){
+     const response=await fetch(base+'/live',{signal:AbortSignal.timeout(3000)});
+     assert.equal(response.status,502);
+     await response.text();
+     // Allow the async pump finally to release the row before the next GET.
+     for(let j=0;j<100&&broker.stats().activeFeeds;j++)
+       await new Promise(r=>setTimeout(r,5));
+     assert.equal(broker.stats().activeFeeds,0);
+     now+=1000;
+   }
+   let stats=broker.stats();
+   assert.equal(stats.recentIncidents.length,64);
+   assert.equal(stats.recentIncidents[0].channel,70);
+   assert.equal(stats.recentIncidents.at(-1).channel,7);
+   for(let i=0;i<35;i++){
+     const response=await fetch(base+'/live',{signal:AbortSignal.timeout(3000)});
+     assert.equal(response.status,200);
+     await response.arrayBuffer();
+     for(let j=0;j<100&&broker.stats().activeFeeds;j++)
+       await new Promise(r=>setTimeout(r,5));
+     assert.equal(broker.stats().activeFeeds,0);
+     now+=1000;
+   }
+   stats=broker.stats();
+   assert.equal(stats.events.length,32);
+   assert.equal(stats.recentIncidents.length,64);
+   assert.equal(stats.recentIncidents[0].channel,105);
+   assert.equal(stats.recentIncidents[0].upstreamEnd.reason,'fanout_upstream_ended');
+   assert.ok(stats.recentIncidents.some(x=>x.channel===70&&x.reason==='provider_denied'));
+   assert.doesNotMatch(JSON.stringify(stats.recentIncidents),/licensed\\.example|channel\\.ts/);
+ },{clock:()=>now,providerCooldownMs:20,maxProviderCooldownMs:20,
+    acquireIngressHold:async()=>({ok:true,close:async()=>true}),
+    fetchImpl:async()=>++calls<=70?new Response('denied',{status:403}):new Response(packet)});
+});
+
+test('V5.2 group pacing is bounded and never delays a healthy peer',{timeout:6000},async()=>{
+  for(const scenario of ['both-drain','healthy-peer','both-stuck','disabled']){
+    let writer;
+    const broker=createLiveFanout({
+      minViewersToStart:2,maxViewerQueueBytes:512*1024,groupProgressPacing:scenario!=='disabled',
+      lookup:async()=>[{address:'8.8.8.8',family:4}],
+      acquireIngressHold:async()=>({ok:true,close:async()=>true}),
+      fetchImpl:async()=>new Response(new ReadableStream({start(c){writer=c}}))
+    });
+    class Viewer extends EventEmitter{
+      headersSent=false;destroyed=false;writableEnded=false;writes=0;
+      constructor(blocked){super();this.blocked=blocked;}
+      writeHead(){this.headersSent=true;}
+      get writableLength(){return this.blocked?512*1024:0;}
+      write(){this.writes++;return !this.blocked;}
+      destroy(){this.destroyed=true;this.emit('close');}
+      end(){this.writableEnded=true;this.emit('close');}
+    }
+    const a=new Viewer(true),b=new Viewer(scenario!=='healthy-peer');
+    let timer;
+    try{
+      await broker.handle({method:'GET'},a,SOURCE);
+      await broker.handle({method:'GET'},b,SOURCE);
+      for(let i=0;i<200&&!writer;i++)await new Promise(r=>setTimeout(r,5));
+      assert.ok(writer);
+      if(scenario==='both-drain')timer=setTimeout(()=>{a.blocked=false;b.blocked=false;},60);
+      writer.enqueue(packet);
+      for(let i=0;i<200&&!(a.writes||a.destroyed);i++)await new Promise(r=>setTimeout(r,5));
+      const stats=broker.stats();
+      if(scenario==='both-drain'){
+        assert.equal(a.writes,1);assert.equal(b.writes,1);
+        assert.equal(stats.slowViewerDisconnects,0);
+        assert.equal(stats.viewerGroupPaceWaits,1);
+      }else if(scenario==='healthy-peer'){
+        assert.equal(a.destroyed,true);assert.equal(b.writes,1);
+        assert.equal(stats.viewerGroupPaceWaits,0);
+        assert.equal(stats.slowViewerDisconnects,1);
+      }else{
+        assert.equal(a.destroyed,true);assert.equal(b.destroyed,true);
+        assert.equal(stats.slowViewerDisconnects,2);
+        assert.equal(stats.viewerGroupPaceWaits,scenario==='disabled'?0:1);
+      }
+      assert.ok(stats.viewerGroupPaceWaitMs<450);
+      assert.equal(stats.maxViewerQueueBytes,512*1024);
+    }finally{clearTimeout(timer);broker.close();}
+  }
+});
+
+test('smart bootstrap skips optional cache when live queue headroom is insufficient',{timeout:5000},async()=>{
+ let writer;
+ const broker=createLiveFanout({
+  smartBootstrap:true,maxViewerQueueBytes:512*1024,
+  lookup:async()=>[{address:'8.8.8.8',family:4}],
+  acquireIngressHold:async()=>({ok:true,close:async()=>true}),
+  fetchImpl:async()=>new Response(new ReadableStream({start(c){writer=c}}))
+ });
+ class Viewer extends EventEmitter{
+  headersSent=false;destroyed=false;writableEnded=false;writes=[];
+  constructor(queued){super();this.writableLength=queued}
+  writeHead(){this.headersSent=true}
+  write(bytes){this.writes.push(Buffer.from(bytes));return true}
+  destroy(){this.destroyed=true;this.emit('close')}
+  end(){this.writableEnded=true;this.emit('close')}
+ }
+ const old=new Viewer(0),fresh=new Viewer(512*1024-128*1024);
+ const valid=Buffer.alloc(188*4,0x11);
+ for(let i=0;i<valid.length;i+=188){valid[i]=0x47;valid[i+3]=0x10;}
+ const next=Buffer.from(valid);next[10]=0x33;
+ const wait=async predicate=>{
+  for(let i=0;i<200&&!predicate();i++)await new Promise(r=>setTimeout(r,5));
+  assert.ok(predicate());
+ };
+ try{
+  await broker.handle({method:'GET'},old,SOURCE);await wait(()=>writer);
+  writer.enqueue(valid);await wait(()=>old.writes.length===1);
+  await broker.handle({method:'GET'},fresh,SOURCE);
+  assert.equal(fresh.destroyed,false);assert.equal(fresh.writes.length,0);
+  assert.equal(broker.stats().bootstrapQueueBudgetSkips,1);
+  fresh.writableLength=0;
+  writer.enqueue(next);await wait(()=>fresh.writes.length===1);
+  assert.deepEqual(fresh.writes[0],next);
+  assert.deepEqual(old.writes,[valid,next]);
+  assert.equal(broker.stats().slowViewerDisconnects,0);
+  assert.equal(broker.stats().viewers,2);
+ }finally{broker.close();}
+});
+
+test('viewer write error does not reconnect source or interrupt healthy viewer',{timeout:5000},async()=>{
+ let writer,calls=0;
+ const broker=createLiveFanout({
+  minViewersToStart:2,reconnectOnUpstreamEnd:true,
+  lookup:async()=>[{address:'8.8.8.8',family:4}],
+  acquireIngressHold:async()=>({ok:true,close:async()=>true}),
+  fetchImpl:async()=>{calls++;return new Response(new ReadableStream({start(c){writer=c}}));}
+ });
+ class Viewer extends EventEmitter{
+  headersSent=false;destroyed=false;writableEnded=false;writableLength=0;writes=[];
+  constructor(failing){super();this.failing=failing}
+  writeHead(){this.headersSent=true}
+  write(bytes){if(this.failing)throw Error('private viewer error');this.writes.push(Buffer.from(bytes));return true}
+  destroy(){this.destroyed=true;this.emit('close')}
+  end(){this.writableEnded=true;this.emit('close')}
+ }
+ const bad=new Viewer(true),good=new Viewer(false);
+ const until=async predicate=>{
+  for(let i=0;i<200&&!predicate();i++)await new Promise(r=>setTimeout(r,5));
+  assert.ok(predicate());
+ };
+ try{
+  await broker.handle({method:'GET'},bad,SOURCE);
+  await broker.handle({method:'GET'},good,SOURCE);
+  await until(()=>writer);
+  writer.enqueue(packet);await until(()=>good.writes.length===1);
+  writer.enqueue(packet);await until(()=>good.writes.length===2);
+  assert.equal(bad.destroyed,true);assert.equal(good.destroyed,false);
+  assert.deepEqual(good.writes,[packet,packet]);
+  const s=broker.stats();
+  assert.equal(calls,1);assert.equal(s.activeFeeds,1);assert.equal(s.viewers,1);
+  assert.equal(s.upstreamReconnects,0);assert.equal(s.viewerWriteFailures,1);
+  assert.ok(s.recentIncidents.some(e=>e.kind==='viewer_write_failed'));
+  assert.ok(!JSON.stringify(s).includes('private viewer error'));
+ }finally{broker.close()}
+});
+
+test('adaptive pacing detects mixed short transient flaps without penalizing a recovered source',()=>{
+ let streak=0;
+ streak=relayFlapStreak(streak,'fanout_upstream_ended',12000,200);
+ assert.equal(streak,1);assert.equal(relayFlapDelayMs(100,streak),100);
+ streak=relayFlapStreak(streak,'other_transport',11000,200);
+ streak=relayFlapStreak(streak,'fanout_read_idle_timeout',14000,200);
+ assert.equal(streak,3);assert.equal(relayFlapDelayMs(100,streak),500);
+ streak=relayFlapStreak(streak,'provider_unavailable',null,503);
+ assert.equal(streak,4);
+ assert.equal(relayFlapStreak(streak,'provider_denied',null,403),4);
+ assert.equal(relayFlapStreak(streak,'provider_unavailable',null,404),4);
+ for(let i=0;i<20;i++)streak=relayFlapStreak(streak,'other_transport',10000,200);
+ assert.equal(streak,6);assert.equal(relayFlapDelayMs(100,streak),2000);
+ assert.equal(relayFlapStreak(streak,'fanout_upstream_ended',60000,200),0);
+ assert.equal(relayFlapStreak(0,'relay_private_origin',null,null),0);
+});
+
+test('async response error during upstream idle affects only the failed viewer',{timeout:5000},async()=>{
+ let writer,calls=0;
+ const broker=createLiveFanout({
+  minViewersToStart:2,reconnectOnUpstreamEnd:true,
+  lookup:async()=>[{address:'8.8.8.8',family:4}],
+  acquireIngressHold:async()=>({ok:true,close:async()=>true}),
+  fetchImpl:async()=>{calls++;return new Response(new ReadableStream({start(c){writer=c}}));}
+ });
+ class Viewer extends EventEmitter{
+  headersSent=false;destroyed=false;writableEnded=false;writableLength=0;writes=[];
+  writeHead(){this.headersSent=true}
+  write(bytes){this.writes.push(Buffer.from(bytes));return true}
+  destroy(){this.destroyed=true;this.emit('close')}
+  end(){this.writableEnded=true;this.emit('close')}
+ }
+ const bad=new Viewer(),good=new Viewer();
+ const until=async predicate=>{
+  for(let i=0;i<200&&!predicate();i++)await new Promise(r=>setTimeout(r,5));
+  assert.ok(predicate());
+ };
+ try{
+  await broker.handle({method:'GET'},bad,SOURCE);
+  await broker.handle({method:'GET'},good,SOURCE);
+  await until(()=>writer);
+  writer.enqueue(packet);await until(()=>good.writes.length===1);
+  bad.emit('error',Error('private transport details'));
+  bad.emit('error',Error('duplicate error'));
+  assert.equal(bad.destroyed,true);
+  assert.equal(broker.stats().viewers,1);
+  writer.enqueue(packet);await until(()=>good.writes.length===2);
+  assert.deepEqual(good.writes,[packet,packet]);
+  const s=broker.stats();
+  assert.equal(calls,1);assert.equal(s.upstreamReconnects,0);
+  assert.equal(s.viewerTransportErrors,1);
+  assert.ok(s.recentIncidents.some(e=>e.kind==='viewer_transport_error'));
+  assert.ok(!JSON.stringify(s).includes('private transport details'));
+ }finally{broker.close()}
+});
+
+test('viewer header or end failure is isolated from healthy shared response and drain',{timeout:5000},async()=>{
+ for(const stage of ['headers','end']){
+  let writer,calls=0;
+  const broker=createLiveFanout({
+   minViewersToStart:2,reconnectOnUpstreamEnd:true,
+   lookup:async()=>[{address:'8.8.8.8',family:4}],
+   acquireIngressHold:async()=>({ok:true,close:async()=>true}),
+   fetchImpl:async()=>{calls++;return new Response(new ReadableStream({start(c){writer=c}}));}
+  });
+  class Viewer extends EventEmitter{
+   headersSent=false;destroyed=false;writableEnded=false;writableLength=0;writes=[];
+   constructor(failing){super();this.failing=failing}
+   writeHead(){if(this.failing&&stage==='headers')throw Error('private header error');this.headersSent=true}
+   write(bytes){this.writes.push(Buffer.from(bytes));return true}
+   destroy(){this.destroyed=true;this.emit('close')}
+   end(){if(this.failing&&stage==='end')throw Error('private end error');this.writableEnded=true;this.emit('close')}
+  }
+  const bad=new Viewer(true),good=new Viewer(false);
+  const until=async predicate=>{for(let i=0;i<200&&!predicate();i++)await new Promise(r=>setTimeout(r,5));assert.ok(predicate())};
+  try{
+   await broker.handle({method:'GET'},bad,SOURCE);
+   await broker.handle({method:'GET'},good,SOURCE);
+   await until(()=>writer);
+   writer.enqueue(packet);await until(()=>good.writes.length===1);
+   writer.enqueue(packet);await until(()=>good.writes.length===2);
+   assert.deepEqual(good.writes,[packet,packet]);
+   assert.equal(calls,1);assert.equal(broker.stats().upstreamReconnects,0);
+   broker.drain();
+   assert.equal(bad.destroyed,true);assert.equal(good.writableEnded,true);
+   const stats=broker.stats();
+   assert.equal(stats.activeFeeds,0);assert.equal(stats.viewers,0);
+   assert.equal(stats.viewerWriteFailures,1);
+   assert.ok(!JSON.stringify(stats).includes('private'));
+  }finally{broker.close()}
+ }
+});
+
+test('abandoned source-release waiters detach without releasing the provider fence',async()=>{
+ const {createPendingReleaseWaiter}=await import('../src/live-fanout.mjs');
+ const wait=createPendingReleaseWaiter();
+ let release,subscriptions=0;
+ const pending=new Promise(r=>release=r);
+ const nativeThen=pending.then.bind(pending);
+ pending.then=(...args)=>{subscriptions++;return nativeThen(...args)};
+ const viewers=Array.from({length:100},()=>new EventEmitter());
+ const waits=viewers.map(v=>wait(pending,v,()=>false,500));
+ for(const v of viewers)v.emit('close');
+ assert.ok((await Promise.all(waits)).every(x=>x===false));
+ assert.ok(viewers.every(v=>v.listenerCount('close')===0));
+ const timedOut=new EventEmitter();
+ assert.equal(await wait(pending,timedOut,()=>false,10),false);
+ assert.equal(timedOut.listenerCount('close'),0);
+ assert.equal(subscriptions,1);
+ const fresh=new EventEmitter();
+ let completed=false;
+ const remaining=wait(pending,fresh,()=>false,500).then(ok=>{completed=true;return ok});
+ await Promise.resolve();
+ assert.equal(completed,false);
+ release();
+ assert.equal(await remaining,true);
+ assert.equal(fresh.listenerCount('close'),0);
+ assert.equal(subscriptions,1);
 });

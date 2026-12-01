@@ -57,3 +57,76 @@ test('malformed PCR reserved bits, extension and adaptation length do not poison
  const s=probe.summary();
  assert.equal(s.samples,2);assert.equal(s.forwardWithin,0);assert.equal(s.backwardWithin,0);
 });
+
+test('PCR boundary magnitude reports a two minute clock reset but not playback delay',()=>{
+ const probe=createTsClockProbe();
+ probe.beginSession();
+ probe.push(Buffer.concat([pcr(120*90000),pcr(121*90000)]));
+ probe.beginSession();
+ probe.push(Buffer.concat([pcr(90000),pcr(180000)]));
+ let s=probe.summary();
+ assert.equal(s.lastBoundaryDeltaMs,-120000);
+ assert.equal(s.maxBackwardAcrossMs,120000);
+ assert.equal(s.maxForwardAcrossMs,0);
+ assert.equal(s.decodedVideoVerified,false);
+ probe.beginSession();
+ assert.equal(probe.summary().lastBoundaryDeltaMs,null);
+ probe.push(Buffer.concat([pcr(32*90000),pcr(33*90000)]));
+ s=probe.summary();
+ assert.equal(s.lastBoundaryDeltaMs,30000);
+ assert.equal(s.maxForwardAcrossMs,30000);
+ assert.equal(s.maxBackwardAcrossMs,120000);
+ probe.beginSession();
+ probe.push(Buffer.concat([pcr(90000,{discontinuity:true}),pcr(180000)]));
+ assert.equal(probe.summary().lastBoundaryDeltaMs,null);
+ assert.equal(probe.summary().maxBackwardAcrossMs,120000);
+});
+test('PCR wrap is a normal boundary advance, not a large backward reset',()=>{
+ const probe=createTsClockProbe();
+ probe.beginSession();
+ probe.push(Buffer.concat([pcr(2**33-90000),pcr(2**33-45000)]));
+ probe.beginSession();
+ probe.push(Buffer.concat([pcr(45000),pcr(90000)]));
+ const s=probe.summary();
+ assert.equal(s.lastBoundaryDeltaMs,1000);
+ assert.equal(s.maxBackwardAcrossMs,0);
+ assert.equal(s.maxForwardAcrossMs,0);
+});
+
+test('monotonic arrival versus stable PCR measures relative deficit and surplus, not screen delay',()=>{
+ const probe=createTsClockProbe();probe.beginSession();
+ probe.push(Buffer.concat([pcr(0),pcr(0)]),1000);
+ probe.push(pcr(90000),2000);
+ probe.push(pcr(180000),4000);
+ probe.push(pcr(450000),5000);
+ let s=probe.summary().relativeProgress;
+ assert.equal(s.samples,3);
+ assert.equal(s.maxDeficitMs,1000);
+ assert.equal(s.maxSurplusMs,1000);
+ assert.equal(s.absoluteLiveLatencyVerified,false);
+ probe.push(pcr(100,{discontinuity:true}),6000);
+ probe.push(pcr(90100),7000);
+ s=probe.summary().relativeProgress;
+ assert.equal(s.resets,1);
+ assert.equal(s.samples,4);
+ assert.equal(s.maxDeficitMs,1000);
+ probe.beginSession();
+ probe.push(Buffer.concat([pcr(50000000),pcr(50000000)]),8000);
+ probe.push(pcr(50090000),9000);
+ s=probe.summary().relativeProgress;
+ assert.equal(s.samples,5);
+ assert.equal(s.maxDeficitMs,1000);
+});
+test('relative PCR progression resets on unexpected jumps and reversed arrival clocks',()=>{
+ const probe=createTsClockProbe();probe.beginSession();
+ probe.push(Buffer.concat([pcr(0),pcr(0)]),0);
+ probe.push(pcr(90000),1000);
+ probe.push(pcr(3000000),2000);
+ probe.push(pcr(3090000),3000);
+ probe.push(pcr(3180000),2500);
+ probe.push(pcr(3270000),3500);
+ const s=probe.summary().relativeProgress;
+ assert.equal(s.samples,3);
+ assert.equal(s.resets,2);
+ assert.equal(s.maxDeficitMs,0);assert.equal(s.maxSurplusMs,0);
+});

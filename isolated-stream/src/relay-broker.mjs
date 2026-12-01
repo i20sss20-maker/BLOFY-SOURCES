@@ -118,13 +118,17 @@ export function createRelayBroker({
   // Non-shared VOD/TS relay clients are not counted by shared fanout.
   // Track their response lifecycle so an idle shared-source recovery can
   // NEVER restart this process during an unrelated customer download.
-  let activeDirectMediaClients=0;
+  let activeDirectMediaClients=0,activeDirectRequests=0;
   let draining=false;
   let pendingIngressHolds=0,unconfirmedIngressReleases=0;
   let finishDrain;
   const ingressDrained=new Promise(resolve=>{finishDrain=resolve;});
   function checkDrain(){
-    if(draining&&pendingIngressHolds===0)finishDrain({unconfirmedIngressReleases});
+    if(draining&&pendingIngressHolds===0&&activeDirectRequests===0)finishDrain({unconfirmedIngressReleases});
+  }
+  function finishDirectRequest(){
+    activeDirectRequests--;
+    checkDrain();
   }
   function ingressSettled(confirmed){
     pendingIngressHolds--;
@@ -132,7 +136,7 @@ export function createRelayBroker({
     checkDrain();
   }
   async function acquireTrackedHold(){
-    if(!runtimeLease.allows())return {ok:false};
+    if(draining||!runtimeLease.allows())return {ok:false};
     pendingIngressHolds++;
     let hold;
     try{hold=await acquireIngressHold();}catch{
@@ -152,7 +156,7 @@ export function createRelayBroker({
       });
       return closing;
     }};
-    if(!runtimeLease.allows()){void tracked.close();return {ok:false};}
+    if(draining||!runtimeLease.allows()){void tracked.close();return {ok:false};}
     return tracked;
   }
   const directControllers=new Set();
@@ -168,6 +172,7 @@ export function createRelayBroker({
     // Explicit opt-in; production behavior is unchanged by default.
     extendedRecovery:runtimeLeaseEnv.BLOFY_RELAY_EXTENDED_RECOVERY==='1',
     progressAwarePacing:runtimeLeaseEnv.BLOFY_RELAY_PROGRESS_PACING==='1',
+    groupProgressPacing:runtimeLeaseEnv.BLOFY_RELAY_GROUP_PROGRESS_PACING==='1',
     maxReconnectAttempts:runtimeLeaseEnv.BLOFY_RELAY_EXTENDED_RECOVERY==='1'?5:3,
     initialTransientRetries:sharedLiveEnabled===true?1:0,
     reconnectDiscontinuity:runtimeLeaseEnv.BLOFY_RELAY_TS_DISCONTINUITY==='1',
@@ -190,8 +195,9 @@ export function createRelayBroker({
       allowCrossOriginFrom=specified.origin;
   }catch{}
   function prune(){
+    const now=clock();
     for(const [id,row] of tickets){
-      if(row.expiresAt<=clock()||row.uses>=5)tickets.delete(id);
+      if(row.expiresAt<=now||row.uses>=5)tickets.delete(id);
     }
     // Never silently evict a valid active capability when capacity is full.
     // An attacker must not force other subscribers to lose valid tickets.
@@ -222,6 +228,9 @@ export function createRelayBroker({
       return respond(res,400,{ok:false,code});
     }
     if(draining||!runtimeLease.allows()||!await allowIngress()||draining||!runtimeLease.allows())return rejectDrain(res);
+    // The issuing gateway may have abandoned its request during DNS or
+    // admission. Do not retain a capability it can no longer receive.
+    if(req.aborted||res.destroyed||res.writableEnded)return;
     prune();
     if(tickets.size>=maxTickets){
       quota.capacityRejected++;
@@ -273,6 +282,7 @@ export function createRelayBroker({
     if(!runtimeLease.allows()||!await allowIngress()||draining||!runtimeLease.allows())return rejectDrain(res);
     // Recheck after the asynchronous gate call, since concurrent redemption
     // or drain may have removed this capability in the meantime.
+    if(req.aborted||res.destroyed||res.writableEnded)return;
     if(tickets.get(match[1])!==row||row.expiresAt<=clock()||row.uses>=5)return respond(res,410,{ok:false,code:'relay_ticket_expired'});
     row.uses++;
     if(row.uses>=5)tickets.delete(match[1]);
@@ -287,10 +297,13 @@ export function createRelayBroker({
         return failRelay(res,'relay_provider_unavailable');
       }
     }
+    // Count HEAD, GET and admission-in-flight as direct requests. The
+    // idle orphan recovery must not restart during any of these operations.
+    activeDirectRequests++;
     const ingressHold=await acquireTrackedHold();
-    if(!ingressHold?.ok)return rejectDrain(res);
+    if(!ingressHold?.ok){finishDirectRequest();if(!res.destroyed&&!res.writableEnded)return rejectDrain(res);return;}
     if(draining||req.aborted||res.destroyed||res.writableEnded){
-      await ingressHold.close().catch(()=>{});
+      try{await ingressHold.close().catch(()=>{});}finally{finishDirectRequest();}
       if(!res.destroyed&&!res.writableEnded)return rejectDrain(res);
       return;
     }
@@ -310,7 +323,18 @@ export function createRelayBroker({
     const onAborted=()=>controller.abort();
     req.once('aborted',onAborted);
     res.once('close',onClose);
-    let upstream;
+    let upstream,reader;
+    // Keep one cleanup path for every acquired reader, including failures
+    // before the first playable byte or before pipeline installation.
+    async function releaseDirectReader(){
+      if(!reader)return;
+      const current=reader;reader=null;
+      try{await current.cancel()}catch{}finally{try{current.releaseLock()}catch{}}
+    }
+    // Recheck ownership after each async DNS/redirect step. Aborting fetch
+    // is necessary, but not sufficient for an injected/noncooperative fetch.
+    const directFenced=()=>draining||!runtimeLease.allows()||controller.signal.aborted||req.aborted||res.destroyed||res.writableEnded;
+    const rejectDirectFence=()=>{if(!res.destroyed&&!res.writableEnded)return rejectDrain(res);};
     try{
       let target=await assertPublicMediaUrl(row.sourceUrl,{lookup});
       const originalOrigin=target.origin;
@@ -328,11 +352,13 @@ export function createRelayBroker({
       // Keep at most three validated provider redirects and five total calls.
       const firstByteRange=/^bytes=0-(?:[0-9]{0,12})$/i.test(headers.range||'');
       for(let i=0;i<5;i++){
+        if(directFenced())return rejectDirectFence();
         const timer=setTimeout(()=>controller.abort(),12000);
         try{
           upstream=await fetchImpl(target,{method:req.method,headers,redirect:'manual',
             signal:controller.signal});
         }finally{clearTimeout(timer)}
+        if(directFenced())return rejectDirectFence();
         if([301,302,303,307,308].includes(upstream.status)){
           const location=upstream.headers.get('location');
           await upstream.body?.cancel().catch(()=>{});
@@ -373,19 +399,32 @@ export function createRelayBroker({
         return res.end();
       }
       if(!upstream.body)throw new Error('relay_upstream_empty');
-      const reader=upstream.body.getReader();
+      reader=upstream.body.getReader();
       let first;
       // Some providers send HTTP 200 headers and then never send media bytes.
       // Bound this pre-playback stall without placing a timeout on a healthy
       // long-running live stream after its first chunk arrives.
       const firstByteTimer=setTimeout(()=>
         controller.abort(new Error('relay_first_byte_timeout')),firstByteTimeoutMs);
-      try{first=await reader.read()}
+      try{
+        // Empty transport chunks are not media or a playback failure. Keep
+        // the original first-byte deadline and yield so abort timers can run.
+        for(;;){
+          controller.signal.throwIfAborted();
+          first=await reader.read();
+          if(first.done||first.value?.byteLength)break;
+          await new Promise(resolve=>setImmediate(resolve));
+        }
+      }
       catch{throw new Error(controller.signal.reason?.message==='relay_first_byte_timeout'
         ?'relay_first_byte_timeout':'relay_upstream_read_failed')}
       finally{clearTimeout(firstByteTimer)}
+      if(directFenced()){
+        await releaseDirectReader();
+        return rejectDirectFence();
+      }
       if(first.done||!inspect(first.value,mime,row.kind)){
-        await reader.cancel().catch(()=>{});
+        await releaseDirectReader();
         return failRelay(res,'relay_not_playable_media');
       }
       res.writeHead(upstream.status,permittedReturnHeaders(upstream));
@@ -423,7 +462,7 @@ export function createRelayBroker({
         }
       })());
       try{await pipeline(generator,res,{signal:controller.signal})}
-      finally{clearTimeout(resumeTimer);try{await reader.cancel()}catch{}try{reader.releaseLock()}catch{}}
+      finally{clearTimeout(resumeTimer);await releaseDirectReader();}
     }catch(error){
       const reason=String(error?.message||'');
       const transportCode=String(error?.cause?.code||error?.code||'');
@@ -443,12 +482,15 @@ export function createRelayBroker({
       req.off('aborted',onAborted);res.off('close',onClose);
       res.off('close',releaseDirectViewer);
       releaseDirectViewer();
+      // A pre-pipeline read error can leave bodyUsed=true with a locked
+      // reader. Release that lock even when body.cancel() is unavailable.
+      await releaseDirectReader();
       directControllers.delete(controller);
       controller.abort();
       if(upstream?.body&&!upstream.bodyUsed){try{await upstream.body.cancel()}catch{}}
       // The registered local request ended; provider-wide release remains an
       // independent check. A lost close acknowledgement leaves a durable hold.
-      await ingressHold.close().catch(()=>{});
+      try{await ingressHold.close().catch(()=>{});}finally{finishDirectRequest();}
     }
   }
   function drain(){
@@ -467,13 +509,17 @@ export function createRelayBroker({
       try{const result=await drain();console.warn('BLOFY_RELAY_RUNTIME_LEASE_REVOKED',JSON.stringify({unconfirmedIngressReleases:result.unconfirmedIngressReleases}));}
       finally{clearTimeout(deadline);terminateRuntime()}
     }});
-  return {enabled,issue,relay,drain,stats:()=>({enabled,activeTickets:tickets.size,runtimeLease:runtimeLease.status(),
-    sharedLiveEnabled,activeDirectMediaClients,pendingIngressHolds,unconfirmedIngressReleases,fanout:fanout.stats(),
+  return {enabled,issue,relay,drain,stats:()=>{
+    // Expired capabilities do not count as outstanding admissions, even
+    // during a quiet period with no new grant issuance.
+    prune();
+    return {enabled,activeTickets:tickets.size,runtimeLease:runtimeLease.status(),
+    sharedLiveEnabled,activeDirectMediaClients,activeDirectRequests,draining,pendingIngressHolds,unconfirmedIngressReleases,fanout:fanout.stats(),
     security:{grantsIssued:quota.grantsIssued,
       issuerAuthDenied:quota.issuerAuthDenied,
       issuanceThrottled:quota.issuanceThrottled,
       capacityRejected:quota.capacityRejected,
       maxTickets,maxIssuesPerSecond,maxIssuesPerMinute},
     relayFailureTotal:Object.values(failureCounts).reduce((a,b)=>a+b,0),
-    relayFailureCounts:{...failureCounts}})};
+    relayFailureCounts:{...failureCounts}};}};
 }

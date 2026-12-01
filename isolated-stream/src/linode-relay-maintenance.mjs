@@ -18,7 +18,11 @@ export function drainObservation(stats){
  const f=stats?.fanout;
  const counters={activeFeeds:f?.activeFeeds,viewers:f?.viewers,
   pendingSourceHandoffs:f?.pendingSourceHandoffs,
-  activeDirectMediaClients:stats?.activeDirectMediaClients};
+  activeDirectMediaClients:stats?.activeDirectMediaClients,
+  activeDirectRequests:stats?.activeDirectRequests,
+  pendingIngressHolds:stats?.pendingIngressHolds,
+  unconfirmedIngressReleases:stats?.unconfirmedIngressReleases,
+  activeTickets:stats?.activeTickets};
  const localRelayIdle=Object.values(counters).every(v=>Number.isSafeInteger(v)&&v===0);
  return {...Object.fromEntries(Object.entries(counters).map(([k,v])=>[k,Number.isSafeInteger(v)&&v>=0?v:null])),
   localRelayIdle,providerSlotVerified:false,allPathsDrained:false};

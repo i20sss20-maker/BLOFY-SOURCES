@@ -4,11 +4,11 @@
 // into production fanout: the production image does not ship FFmpeg.
 import {spawn} from 'node:child_process';
 
-export function createStreamingTsRemux(){
+export function createStreamingTsRemux({spawnImpl=spawn}={}){
  // Real-source canary exposed intermittent codec discovery failures at
  // 64 KiB/0.5 s. Allow a bounded longer initial probe; the independent
  // fanout output watchdog still applies. Startup latency requires validation.
- const child=spawn('ffmpeg',['-hide_banner','-loglevel','warning','-probesize','4194304',
+ const child=spawnImpl('ffmpeg',['-hide_banner','-loglevel','warning','-probesize','4194304',
    '-analyzeduration','5000000','-dts_delta_threshold','0.5','-fflags','+genpts',
    // Preserve all audio tracks (including alternate commentators) in the
    // single-program video canary. Multiprogram/subtitle/data compatibility
@@ -21,16 +21,16 @@ export function createStreamingTsRemux(){
      env:{PATH:'/usr/local/bin:/usr/bin:/bin',LANG:'C',LC_ALL:'C'}
    });
  let stderrBytes=0,writing=false,ended=false,stopped=false,closed=false;
- let spawnFailed=false;
+ let spawnFailed=false,pendingWrite=null;
  // Never retain or expose stderr text. FFmpeg diagnostics can contain data
  // derived from the incoming media. Drain it to avoid subprocess blocking.
  child.stderr.on('data',chunk=>{stderrBytes=Math.min(Number.MAX_SAFE_INTEGER,stderrBytes+chunk.length);});
  child.stdin.on('error',()=>{});
  child.stdout.on('error',()=>{});
  const completed=new Promise(resolve=>{
-   child.once('error',()=>{spawnFailed=true;});
+   child.once('error',()=>{spawnFailed=true;pendingWrite?.('remux_write_failed');});
    child.once('close',(code,signal)=>{
-    closed=true;resolve({code,signal,spawnFailed,stderrBytes});
+    closed=true;pendingWrite?.('remux_write_failed');resolve({code,signal,spawnFailed,stderrBytes});
    });
  });
  function write(chunk){
@@ -41,13 +41,14 @@ export function createStreamingTsRemux(){
    return new Promise((resolve,reject)=>{
     let settled=false;
     const finish=error=>{
-      if(settled)return;settled=true;clearTimeout(timer);writing=false;
+      if(settled)return;settled=true;clearTimeout(timer);writing=false;pendingWrite=null;
       if(error)reject(Error(error));else resolve();
     };
     // A wedged process or output consumer must not pin a source forever.
     const timer=setTimeout(()=>{
-      void stop();finish('remux_write_timeout');
+      finish('remux_write_timeout');void stop();
     },5000);
+    pendingWrite=finish;
     try{child.stdin.write(chunk,error=>finish(error?'remux_write_failed':null));}
     catch{finish('remux_write_failed');}
    });
@@ -57,7 +58,7 @@ export function createStreamingTsRemux(){
    if(!ended&&!stopped&&!closed){ended=true;child.stdin.end();}
  }
  function stop(){
-   if(!stopped&&!closed){stopped=true;child.kill('SIGKILL');}
+   if(!stopped&&!closed){stopped=true;pendingWrite?.('remux_write_failed');child.kill('SIGKILL');}
    return completed;
  }
  // Consumer MUST drain output continuously; native pipe backpressure is

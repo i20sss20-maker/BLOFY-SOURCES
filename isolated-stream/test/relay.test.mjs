@@ -560,3 +560,188 @@ test('direct movie relay in-flight is counted and released when its HTTP request
   },{fetchImpl});
  }finally{releaseProvider?.()}
 });
+
+for(const stage of ['dns','provider-response','first-media']){
+ test('direct media cannot start after drain during '+stage,{timeout:5000},async()=>{
+  const {createServer}=await import('node:http');
+  let release,entered;
+  const gate=new Promise(r=>release=r);
+  const waiting=new Promise(r=>entered=r);
+  let lookups=0,calls=0,cancels=0;
+  const broker=createRelayBroker({sharedToken:shared,runtimeLeaseEnv:{},
+   allowIngress:async()=>true,acquireIngressHold:async()=>({ok:true,close:async()=>true}),
+   lookup:async()=>{
+    if(++lookups===2&&stage==='dns'){entered();await gate;}
+    return [{address:'93.184.216.34',family:4}];
+   },
+   fetchImpl:async()=>{
+    calls++;
+    if(stage==='provider-response'){entered();await gate;}
+    return new Response(new ReadableStream({
+     async pull(c){if(stage==='first-media'){entered();await gate;}c.enqueue(ts);},
+     cancel(){cancels++;}
+    }),{headers:{'content-type':'video/mp2t'}});
+   }
+  });
+  const server=createServer((req,res)=>{
+   if(req.url?.startsWith('/internal/relay-grants'))void broker.issue(req,res);
+   else void broker.relay(req,res);
+  });
+  server.listen(0,'127.0.0.1');await once(server,'listening');
+  const origin='http://127.0.0.1:'+server.address().port;
+  try{
+   const grant=await issue(origin,{kind:'movie',sourceUrl:'https://allowed.example/movie/u/p/3.ts'});
+   assert.equal(grant.status,201);
+   const token=await grant.json();
+   const request=fetch(origin+token.path,{signal:AbortSignal.timeout(3500)});
+   await waiting;
+   const draining=broker.drain();release();
+   const response=await request;
+   assert.equal(response.status,503);
+   assert.equal((await response.json()).code,'relay_draining');
+   await draining;
+   assert.equal(calls,stage==='dns'?0:1);
+   assert.equal(cancels,stage==='dns'?0:1);
+   assert.equal(broker.stats().pendingIngressHolds,0);
+   assert.equal(broker.stats().activeDirectMediaClients,0);
+  }finally{release();void broker.drain();server.closeAllConnections();await new Promise(r=>server.close(r));}
+ });
+}
+
+test('direct HEAD remains counted during admission, fetch and hold cleanup',{timeout:5000},async()=>{
+ const {createServer}=await import('node:http');
+ function gate(){let release,entered;const waiting=new Promise(r=>entered=r);const done=new Promise(r=>release=r);return {waiting,release,hold:async()=>{entered();await done;}};}
+ const admission=gate(),provider=gate(),cleanup=gate();
+ const broker=createRelayBroker({sharedToken:shared,runtimeLeaseEnv:{},
+  allowIngress:async()=>true,acquireIngressHold:async()=>{await admission.hold();return {ok:true,close:async()=>{await cleanup.hold();return true;}};},
+  lookup:async()=>[{address:'93.184.216.34',family:4}],
+  fetchImpl:async()=>{await provider.hold();return new Response(null,{headers:{'content-type':'video/mp2t'}});}
+ });
+ const server=createServer((req,res)=>{
+  if(req.url?.startsWith('/internal/relay-grants'))void broker.issue(req,res);
+  else void broker.relay(req,res);
+ });
+ server.listen(0,'127.0.0.1');await once(server,'listening');
+ const origin='http://127.0.0.1:'+server.address().port;
+ try{
+  const grant=await issue(origin);assert.equal(grant.status,201);
+  const token=await grant.json();
+  const request=fetch(origin+token.path,{method:'HEAD',signal:AbortSignal.timeout(4000)});
+  for(const phase of [admission,provider,cleanup]){
+   await phase.waiting;
+   const s=broker.stats();
+   assert.equal(s.activeDirectRequests,1);
+   assert.equal(s.activeDirectMediaClients,0);
+   phase.release();
+  }
+  assert.equal((await request).status,200);
+  await broker.drain();
+  for(let i=0;i<100&&broker.stats().activeDirectRequests;i++)await new Promise(r=>setTimeout(r,5));
+  assert.equal(broker.stats().activeDirectRequests,0);
+  assert.equal(broker.stats().draining,true);
+ }finally{admission.release();provider.release();cleanup.release();void broker.drain();server.closeAllConnections();await new Promise(r=>server.close(r));}
+});
+
+test('direct reader is unlocked after invalid first chunk or first read error',async()=>{
+ for(const stage of ['invalid-media','read-error']){
+  let upstream;
+  await host(async origin=>{
+   const grant=await issue(origin,{kind:'live',sourceUrl:'https://allowed.example/live/u/p/3.ts'});
+   assert.equal(grant.status,201);
+   const token=await grant.json();
+   const response=await fetch(origin+token.path);
+   assert.equal(response.status,502);
+   await response.text();
+   for(let i=0;i<100&&upstream.body.locked;i++)await new Promise(r=>setTimeout(r,5));
+   assert.equal(upstream.body.locked,false);
+  },{fetchImpl:async()=>{
+   upstream=new Response(new ReadableStream({
+    start(controller){
+     if(stage==='read-error')controller.error(Error('fixture read failure'));
+     else {controller.enqueue(Buffer.from('<html>fixture error</html>'));controller.close();}
+    }
+   }),{headers:{'content-type':'video/mp2t'}});
+   return upstream;
+  }});
+ }
+});
+
+test('empty first chunks do not reject a subsequent playable direct stream',async()=>{
+ const bytes=Buffer.alloc(188*3,0x11);
+ for(let i=0;i<bytes.length;i+=188)bytes[i]=0x47;
+ await host(async origin=>{
+  const grant=await issue(origin,{kind:'live',sourceUrl:'https://allowed.example/live/u/p/3.ts'});
+  assert.equal(grant.status,201);
+  const token=await grant.json();
+  const response=await fetch(origin+token.path);
+  assert.equal(response.status,200);
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()),bytes);
+ },{fetchImpl:async()=>new Response(new ReadableStream({
+  start(controller){controller.enqueue(new Uint8Array(0));controller.enqueue(new Uint8Array(0));controller.enqueue(bytes);controller.close();}
+ }),{headers:{'content-type':'video/mp2t'}})});
+});
+
+test('relay health excludes expired capabilities without new grant issuance',async()=>{
+ const {createServer}=await import('node:http');
+ let now=100000;
+ const broker=createRelayBroker({sharedToken:shared,clock:()=>now,runtimeLeaseEnv:{},
+  allowIngress:async()=>true,lookup:async()=>[{address:'93.184.216.34',family:4}]});
+ const server=createServer((req,res)=>void broker.issue(req,res));
+ server.listen(0,'127.0.0.1');await once(server,'listening');
+ const origin='http://127.0.0.1:'+server.address().port;
+ try{
+  assert.equal((await issue(origin)).status,201);
+  assert.equal(broker.stats().activeTickets,1);
+  now+=44999;
+  assert.equal(broker.stats().activeTickets,1);
+  now++;
+  assert.equal(broker.stats().activeTickets,0);
+  assert.equal(broker.stats().security.grantsIssued,1);
+ }finally{await broker.drain();server.closeAllConnections();await new Promise(r=>server.close(r));}
+});
+
+test('drain completion waits for an admission in flight to release its hold',async()=>{
+ const {createServer}=await import('node:http');
+ let enterAdmission,releaseAdmission,enterCleanup,releaseCleanup;
+ const admissionEntered=new Promise(r=>enterAdmission=r);
+ const admissionGate=new Promise(r=>releaseAdmission=r);
+ const cleanupEntered=new Promise(r=>enterCleanup=r);
+ const cleanupGate=new Promise(r=>releaseCleanup=r);
+ let fetchCalls=0;
+ const broker=createRelayBroker({sharedToken:shared,runtimeLeaseEnv:{},
+  allowIngress:async()=>true,
+  lookup:async()=>[{address:'93.184.216.34',family:4}],
+  acquireIngressHold:async()=>{
+   enterAdmission();await admissionGate;
+   return {ok:true,close:async()=>{enterCleanup();await cleanupGate;return true;}};
+  },
+  fetchImpl:async()=>{fetchCalls++;return new Response(ts);}
+ });
+ const server=createServer((req,res)=>{
+  if(req.url?.startsWith('/internal/relay-grants'))void broker.issue(req,res);
+  else void broker.relay(req,res);
+ });
+ server.listen(0,'127.0.0.1');await once(server,'listening');
+ const origin='http://127.0.0.1:'+server.address().port;
+ try{
+  const grant=await issue(origin);assert.equal(grant.status,201);
+  const token=await grant.json();
+  const request=fetch(origin+token.path,{signal:AbortSignal.timeout(4000)});
+  await admissionEntered;
+  let drained=false;
+  const drain=broker.drain().then(result=>{drained=true;return result;});
+  releaseAdmission();
+  await cleanupEntered;
+  assert.equal(drained,false);
+  assert.equal(broker.stats().pendingIngressHolds,1);
+  releaseCleanup();
+  assert.equal((await request).status,503);
+  assert.equal((await drain).unconfirmedIngressReleases,0);
+  assert.equal(broker.stats().activeDirectRequests,0);
+  assert.equal(broker.stats().pendingIngressHolds,0);
+  assert.equal(fetchCalls,0);
+ }finally{
+  releaseAdmission();releaseCleanup();await broker.drain();
+  server.closeAllConnections();await new Promise(r=>server.close(r));
+ }
+});

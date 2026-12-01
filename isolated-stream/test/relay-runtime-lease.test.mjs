@@ -27,3 +27,32 @@ test('defaults preserve production behavior and misconfiguration fails closed',a
  const lease=createRelayRuntimeLease({enabled:true,configured:false});
  assert.equal(lease.allows(),false);assert.equal(await lease.refresh(),false);
 });
+
+test('lease health distinguishes standby, renewal trouble, expiry and manual stop without claiming upstream release',async()=>{
+ let now=100,mode='deny',resolve;
+ const lease=createRelayRuntimeLease({enabled:true,configured:true,clock:()=>now,autoStart:false,
+  readPermit:async()=>{if(mode==='grant')return true;if(mode==='error')throw Error('private transport');if(mode==='pending')return new Promise(r=>resolve=r);return false}});
+ assert.equal(lease.status().lastGrantAgeMs,null);
+ assert.equal(lease.status().remainingMs,0);
+ assert.equal(await lease.refresh(),false);
+ mode='grant';now=200;assert.equal(await lease.refresh(),true);
+ now=1200;
+ let s=lease.status();
+ assert.equal(s.remainingMs,9000);assert.equal(s.lastGrantAgeMs,1000);
+ assert.equal(s.successfulRenewals,1);assert.equal(s.unsuccessfulRenewals,1);
+ mode='error';assert.equal(await lease.refresh(),true);
+ assert.equal(lease.status().unsuccessfulRenewals,2);
+ mode='pending';now=2200;const pending=lease.refresh();
+ assert.equal(lease.status().renewalInFlight,true);
+ now=10200;s=lease.status();
+ assert.equal(s.revoked,true);assert.equal(s.remainingMs,0);
+ assert.equal(s.providerReleaseVerified,false);
+ resolve(true);assert.equal(await pending,false);
+ assert.equal(lease.status().successfulRenewals,1);
+ assert.equal(lease.status().renewalInFlight,false);
+ assert.ok(!JSON.stringify(lease.status()).includes('private transport'));
+ const stopped=createRelayRuntimeLease({enabled:true,configured:true,autoStart:false,readPermit:async()=>true});
+ assert.equal(await stopped.refresh(),true);stopped.stop();
+ assert.equal(stopped.status().stopped,true);assert.equal(stopped.status().remainingMs,0);
+ assert.equal(stopped.status().permitted,false);
+});
