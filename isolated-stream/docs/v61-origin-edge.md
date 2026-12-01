@@ -57,3 +57,15 @@ remain reserved until their pump and reader cleanup settle; same-content
 replacement and overall edge capacity respect those reservations. Pending
 authorizations receive an explicit 503 when the edge closes. Add shutdown
 and retirement regression cases. No production changes.
+
+## Increment 5: actual central authority contract
+Portal implementation draft: BLOFY-PLAYER-2.0 PR #1022, commit e591a91.
+The engine now has a read-only client for the existing fixed /internal/legacy-ingress
+endpoint with X-Blofy-V6-Owner: 1. This uses the distinct per-engine hold token,
+not a customer credential. The central implementation exposes a durable generation
+under the existing source lock; a separate migration must be explicitly applied
+before enabling the read. Canonical owner IDs are hostbrr and linode; configure
+origin/edge components using those IDs (the earlier synthetic test IDs are fixtures).
+Reject missing, stale, future, unknown or malformed state. No fallback to the old
+legacy response. No provider requests or mutation. Integration with the existing
+customer authorization and content routing still pending, no production mount.
