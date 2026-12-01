@@ -1944,3 +1944,54 @@ test('V5.2 one progress grace survives multiple slices of the same burst',{timeo
     assert.ok(stats.viewerPaceWaitMs<2900);
   }finally{broker.close()}
 });
+
+
+test('V5.2 lab compares retained HTTP with response reset after measured transport gap',{timeout:12000},async()=>{
+  for(const reset of [null,5000]){
+    let calls=0,now=1000,writer;
+    const restored=Buffer.from(packet);restored[10]=0x55;
+    await service(async(base,broker)=>{
+      const response=await fetch(base+'/live',{signal:AbortSignal.timeout(5000)});
+      const reader=response.body.getReader();
+      try{
+        assert.deepEqual(Buffer.from((await reader.read()).value),packet);
+        writer.close();
+        if(reset===null){
+          assert.deepEqual(Buffer.from((await reader.read()).value),restored);
+          assert.equal(broker.stats().experimentalRecoveryViewerResets,0);
+        }else{
+          // The old HTTP response must not carry the new source session.
+          // A real external player may or may not reconnect automatically.
+          const result=await reader.read().then(x=>({done:x.done}),()=>({done:true}));
+          assert.equal(result.done,true);
+          const next=await fetch(base+'/live',{signal:AbortSignal.timeout(5000)});
+          const fresh=next.body.getReader();
+          try{
+            assert.deepEqual(Buffer.from((await fresh.read()).value),restored);
+            assert.equal(broker.stats().experimentalRecoveryViewerResets,1);
+            assert.equal(broker.stats().viewers,1);
+          }finally{await fresh.cancel();}
+        }
+        const stats=broker.stats();
+        assert.equal(calls,2);
+        assert.equal(stats.recoveryTransportGapSamples,1);
+        assert.equal(stats.maxRecoveryTransportGapMs,6000);
+        assert.equal(stats.experimentalRecoveryResetEnabled,reset!==null);
+      }finally{await reader.cancel().catch(()=>{});}
+    },{clock:()=>now,reconnectOnUpstreamEnd:true,experimentalResetAfterRecoveryGapMs:reset,
+      acquireIngressHold:async()=>({ok:true,close:async()=>true}),
+      fetchImpl:async()=>{
+        calls++;
+        if(calls===1)return new Response(new ReadableStream({start(c){writer=c;c.enqueue(packet)}}));
+        now=7000;
+        return new Response(new ReadableStream({start(c){c.enqueue(restored)}}));
+      }});
+  }
+});
+test('V5.2 recovery reset experiment is disabled by default and rejects unsafe configurations',()=>{
+  assert.throws(()=>createLiveFanout({experimentalResetAfterRecoveryGapMs:5000}),/fanout_experimental_recovery_reset_invalid/);
+  assert.throws(()=>createLiveFanout({reconnectOnUpstreamEnd:true,experimentalResetAfterRecoveryGapMs:99}),/fanout_experimental_recovery_reset_invalid/);
+  assert.throws(()=>createLiveFanout({reconnectOnUpstreamEnd:true,experimentalResetAfterRecoveryGapMs:5000,experimentalRemuxFactory:()=>{}}),/fanout_experimental_recovery_reset_invalid/);
+  const broker=createLiveFanout();
+  try{assert.equal(broker.stats().experimentalRecoveryResetEnabled,false);}finally{broker.close();}
+});
