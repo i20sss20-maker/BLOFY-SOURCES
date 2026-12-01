@@ -456,9 +456,9 @@ export function createLiveFanout({
   // reader instead of killing a healthy decoder during a short startup burst.
   // Never slow healthy peers: as soon as another live viewer joins, resume
   // normal isolation. Bound waiting and retain the same strict queue cap.
-  async function paceSoleViewer(row,bytes,deadline){
+  async function paceSoleViewer(row,bytes,pace){
     const started=performance.now();
-    let exhausted=false,previousViewer=null,previousQueued=null,progressAt=null,graceDeadline=null;
+    let exhausted=false,previousViewer=null,previousQueued=null,progressAt=null;
     try{
       while(!row.controller.signal.aborted&&feeds.get(row.key)===row&&row.viewers.size===1){
         const viewer=row.viewers.values().next().value;
@@ -469,14 +469,19 @@ export function createLiveFanout({
         // local drain evidence, not proof of delivery to the final player.
         if(previousQueued-queued>=32768){progressAt=now;previousQueued=queued;}
         else if(queued>previousQueued)previousQueued=queued;
-        let remaining=(graceDeadline??deadline)-now;
-        if(remaining<=0&&progressAwarePacing&&graceDeadline===null&&
+        let remaining=pace.deadline-now;
+        if(remaining<=0&&progressAwarePacing&&!pace.graceUsed&&
            progressAt!==null&&now-progressAt<=500){
           // One bounded grace only for a receiver demonstrably draining.
           // Preserve the original queue cap and multi-viewer isolation;
           // total pacing never exceeds 2.75s per existing 10s window.
           const extra=Math.min(750,2750-(row.viewerPaceWindowMs||0)-(now-started));
-          if(extra>0){graceDeadline=now+extra;remaining=extra;counters.viewerProgressGraceWaits++;}
+          if(extra>0){
+            // Share the single grace across every slice in this burst. A
+            // second slice must neither lose the remaining grace nor renew it.
+            pace.graceUsed=true;pace.deadline=now+extra;remaining=extra;
+            counters.viewerProgressGraceWaits++;
+          }
         }
         if(remaining<=0){exhausted=true;return;}
         await sleep(Math.min(10,remaining));
@@ -541,13 +546,13 @@ export function createLiveFanout({
     const sliceBytes=128*1024;
     // Share one pacing budget across an entire upstream chunk. Previously
     // every slice could wait another two seconds, delaying the live reader.
-    let paceDeadline=null,queued=0;
+    let pace=null,queued=0;
     for(let offset=0;offset<chunk.length;offset+=sliceBytes){
       if(row.controller.signal.aborted||feeds.get(row.key)!==row)return queued;
       const size=Math.min(sliceBytes,chunk.length-offset);
       if(row.viewers.size===1&&row.viewers.values().next().value.writableLength+size>maxViewerQueueBytes){
-        paceDeadline??=relayViewerPaceDeadline(row,performance.now());
-        await paceSoleViewer(row,size,paceDeadline);
+        pace??={deadline:relayViewerPaceDeadline(row,performance.now()),graceUsed:false};
+        await paceSoleViewer(row,size,pace);
       }
       if(row.controller.signal.aborted||feeds.get(row.key)!==row)return queued;
       queued+=deliver(row,chunk.length<=sliceBytes?chunk:Buffer.from(chunk.subarray(offset,offset+size)),receivedAt);
