@@ -493,6 +493,27 @@ export function createRelayBroker({
       try{await ingressHold.close().catch(()=>{});}finally{finishDirectRequest();}
     }
   }
+  // Internal adapter only: no public route and no customer ticket bypass.
+  // Caller MUST authenticate edge identity, grant and central owner epoch.
+  async function serveAuthorizedEdge(req,res,row){
+    if(draining||!enabled||!sharedLiveEnabled||!runtimeLease.allows()||
+       !await allowIngress()||draining||!runtimeLease.allows())return rejectDrain(res);
+    if(req.aborted||res.destroyed||res.writableEnded)return;
+    if(req.method!=='GET'||!row||typeof row.sourceUrl!=='string'||
+       !UUID.test(String(row.licensedSourceId||''))||
+       !Number.isSafeInteger(row.providerMaxConcurrentFeeds)||
+       row.providerMaxConcurrentFeeds<1||row.providerMaxConcurrentFeeds>64)
+      return respond(res,409,{ok:false,code:'relay_shared_source_quota_required'});
+    try{return await fanout.handle(req,res,row.sourceUrl,{
+      licensedSourceId:row.licensedSourceId,
+      providerMaxConcurrentFeeds:row.providerMaxConcurrentFeeds,
+      allowProviderCdn:row.approvedProviderRedirect===true
+    })}catch{
+      if(!res.headersSent&&!res.destroyed&&!res.writableEnded)
+        return failRelay(res,'relay_provider_unavailable');
+      if(!res.destroyed)res.destroy();
+    }
+  }
   function drain(){
     runtimeLease.stop();
     draining=true;tickets.clear();fanout.drain();
@@ -509,7 +530,7 @@ export function createRelayBroker({
       try{const result=await drain();console.warn('BLOFY_RELAY_RUNTIME_LEASE_REVOKED',JSON.stringify({unconfirmedIngressReleases:result.unconfirmedIngressReleases}));}
       finally{clearTimeout(deadline);terminateRuntime()}
     }});
-  return {enabled,issue,relay,drain,stats:()=>{
+  return {enabled,issue,relay,serveAuthorizedEdge,drain,stats:()=>{
     // Expired capabilities do not count as outstanding admissions, even
     // during a quiet period with no new grant issuance.
     prune();

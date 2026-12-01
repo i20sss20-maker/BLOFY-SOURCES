@@ -15,6 +15,8 @@ import {createLiveRestreamSupervisor} from './live-restream-supervisor.mjs';
 import {createVodPreviewBroker} from './vod-preview-broker.mjs';
 import {normalizePrivateRestreamOrigin} from './restream-engine-core.mjs';
 import {createRelayBroker} from './relay-broker.mjs';
+import {createV6OriginEdgeRuntime} from './v6-origin-edge-runtime.mjs';
+import {readV6RuntimeConfig} from './v6-runtime-config.mjs';
 import {createRelayIngressFence} from './engine-ingress-fence.mjs';
 import {createRelayIngressHold} from './engine-ingress-hold.mjs';
 import {relayMaintenanceActive,relayMaintenanceBlocks,drainObservation,relayRetired,retiredRelayBlocks} from './linode-relay-maintenance.mjs';
@@ -74,6 +76,7 @@ export function createStreamServer({
   adminToken='',
   operatorProxyToken='',
   relaySharedToken='',
+  v6OriginEdge=null,
   relayFetchImpl=fetch,
   relayLookup=undefined,
   relayRedirectSourceOrigin='',
@@ -226,11 +229,14 @@ export function createStreamServer({
     providerUsername:process.env.BLOFY_ENGINE_PROVIDER_PILOT_USERNAME||''});
   const qualityMetrics=createEngineQualityMetrics();
   const handleEngineHdTest=createEngineHdTest({metrics:qualityMetrics});
+  // No default route; opt-in configuration requires existing durable guards.
+  const v6=v6OriginEdge===null?null:createV6OriginEdgeRuntime({...v6OriginEdge,broker:relayBroker});
   const app=http.createServer((req,res)=>{
     if(retiredRelayBlocks(req.url,retired)||relayMaintenanceBlocks(req.method,req.url,maintenance)){
       res.setHeader('retry-after','60');
       return safeResponse(res,503,{ok:false,code:'temporary_media_maintenance'});
     }
+    if(v6?.handle(req,res))return;
     if(handleEngineHdTest(req,res))return;
     if(handleContinuousEngineTest(req,res))return;
     if(handleIndependentEngineTest(req,res))return;
@@ -420,7 +426,7 @@ export function createStreamServer({
       checkedAt:new Date().toISOString(),realSalehVerified:false
     }},
     liveSupervisor,autoHealth,streamOps,mediaRedundancy,mediaHlsCanary,mediaHourBuffer,operatorDashboard,sharedReadiness,
-    drainRelay:()=>relayBroker.drain(),relayStats:()=>relayBroker.stats()};
+    drainRelay:()=>{v6?.close();return relayBroker.drain()},relayStats:()=>relayBroker.stats()};
 }
 
 if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href){
@@ -429,6 +435,7 @@ if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href){
     adminToken:process.env.BLOFY_STREAM_ADMIN_TOKEN||'',
     operatorProxyToken:process.env.BLOFY_STREAM_OPERATOR_PROXY_TOKEN||'',
     relaySharedToken:process.env.BLOFY_STREAM_RELAY_SHARED_TOKEN||'',
+    v6OriginEdge:readV6RuntimeConfig(),
     sharedLiveEnabled:process.env.BLOFY_STREAM_SHARED_LIVE_ENABLED==='1',
     sharedLiveMaxFeeds:Number(process.env.BLOFY_STREAM_SHARED_LIVE_MAX_FEEDS||8),
     sharedLiveMaxViewersPerFeed:Number(process.env.BLOFY_STREAM_SHARED_LIVE_MAX_VIEWERS_PER_FEED||128),
