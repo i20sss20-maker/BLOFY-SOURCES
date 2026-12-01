@@ -100,5 +100,13 @@ export function createSrtSessionRegistry({localOrigin,grants,readOwner,clock=Dat
   return {...counts,occupied:rows.size,closed};
  }
  function ownsSession(id,edge){const r=rows.get(id);return !!r&&r.edge===edge}
- return Object.freeze({reserve,start,revalidate,requestStop,confirmWorkerClosed,close,stats,ownsSession});
+ async function confirmActiveSession(id,edge,epoch){
+  const r=rows.get(id);
+  if(closed||!r||r.state!=='active'||r.edge!==edge||r.epoch!==epoch)return false;
+  const owner=await read(),now=clock();
+  if(closed||rows.get(id)!==r||r.state!=='active')return false;
+  if(!fresh(owner,now)||owner.epoch!==r.epoch||now>=r.expiresAt){retire(r);return false}
+  return true;
+ }
+ return Object.freeze({reserve,start,revalidate,requestStop,confirmWorkerClosed,close,stats,ownsSession,confirmActiveSession});
 }

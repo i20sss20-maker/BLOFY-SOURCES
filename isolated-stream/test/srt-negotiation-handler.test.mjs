@@ -6,7 +6,7 @@ import {createOriginEdgeGrants} from '../src/origin-edge-grants.mjs';
 import {createSrtSessionRegistry} from '../src/srt-session-registry.mjs';
 import {createSrtWorkerSupervisor} from '../src/srt-worker-supervisor.mjs';
 import {createSrtNegotiationHandler} from '../src/srt-negotiation-handler.mjs';
-async function harness(run){
+async function harness(run,{revokeDuringBind=false}={}){
  const edge='linode',key='p'.repeat(40),owner=()=>({mode:'active',engineId:'hostbrr',epoch:7,observedAt:Date.now()});
  const grants=createOriginEdgeGrants({secret:Buffer.alloc(32,7),engines:['hostbrr',edge]});
  const registry=createSrtSessionRegistry({localOrigin:'hostbrr',grants,readOwner:async()=>owner()});
@@ -15,7 +15,7 @@ async function harness(run){
   seen=s;let resolve;const completed=new Promise(r=>{resolve=r});
   worker={stop(){stops++;resolve()},completed};return worker
  }});
- const h=createSrtNegotiationHandler({edge,peerSecret:key,registry,supervisor,getBound:async()=>12345});
+ const h=createSrtNegotiationHandler({edge,peerSecret:key,registry,supervisor,getBound:async()=>{if(revokeDuringBind)registry.requestStop(seen.sessionId);return 12345}});
  const server=http.createServer((req,res)=>void h.handle(req,res));
  server.listen(0,'127.0.0.1');await once(server,'listening');
  const url='http://127.0.0.1:'+server.address().port+'/internal/v6/srt-session/';
@@ -37,4 +37,12 @@ test('V6.3 authenticated negotiation binds grant to worker and returns no-store 
   const stopped=await h.request(s.sessionId,'DELETE');assert.equal(stopped.status,202);
   assert.deepEqual(await stopped.json(),{ok:true,closureConfirmed:false});assert.equal(h.stops(),1);
  });
+});
+
+test('V6 SRT negotiation never issues a key after a worker was retired during bind',async()=>{
+ await harness(async h=>{
+  const reply=await h.request();assert.equal(reply.status,503);
+  assert.deepEqual(await reply.json(),{ok:false});
+  assert.equal(h.stops(),1);
+ },{revokeDuringBind:true});
 });

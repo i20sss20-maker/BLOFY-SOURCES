@@ -9,6 +9,7 @@ function eq(a,b){if(typeof a!=='string')return false;const x=Buffer.from(a),y=Bu
 export function createSrtNegotiationHandler({edge,peerSecret,registry,supervisor,getBound,maxPending=16,bindTimeoutMs=2500}={}){
  if(!['hostbrr','linode'].includes(edge)||!SECRET.test(peerSecret||'')||
   typeof registry?.reserve!=='function'||typeof registry?.ownsSession!=='function'||
+  typeof registry?.confirmActiveSession!=='function'||
   typeof supervisor?.start!=='function'||typeof supervisor?.requestStop!=='function'||
   typeof getBound!=='function'||!Number.isSafeInteger(maxPending)||maxPending<1||maxPending>64||
   !Number.isSafeInteger(bindTimeoutMs)||bindTimeoutMs<100||bindTimeoutMs>5000)throw Error('srt_negotiation_config');
@@ -52,7 +53,7 @@ export function createSrtNegotiationHandler({edge,peerSecret,registry,supervisor
    const port=await Promise.race([Promise.resolve().then(()=>getBound(reservation.sessionId)),
     new Promise(resolve=>{timer=setTimeout(()=>resolve(null),bindTimeoutMs)})]);
    if(!Number.isSafeInteger(port)||port<1||port>65535||closed||res.destroyed||
-    !registry.ownsSession(reservation.sessionId,edge)||Date.now()>=reservation.expiresAt){
+    !await registry.confirmActiveSession(reservation.sessionId,edge,reservation.epoch)||closed||res.destroyed||Date.now()>=reservation.expiresAt){
     reply(res,503,{ok:false});return true
    }
    success=true;
