@@ -304,7 +304,8 @@ export function createStreamServer({
       }
       const snapshot=relayBroker.stats(),f=snapshot.fanout;
       return safeResponse(res,200,{ok:true,service:'BLOFY-STREAM',
-        role:'media_plane',relayReady:!retired,customerTrafficEnabled:false,
+        role:'media_plane',relayReady:!retired&&!maintenance,customerTrafficEnabled:false,
+        v6EngineId:v6?.stats().localEngine??null,
         sharedLiveConfigured:snapshot.sharedLiveEnabled,
         activeDirectMediaClients:snapshot.activeDirectMediaClients,
         activeDirectRequests:snapshot.activeDirectRequests,
@@ -330,6 +331,7 @@ export function createStreamServer({
           // Authenticated aggregate timings only; null without observations.
           mediaLatency:f.mediaLatency,
           pendingSourceHandoffs:f.pendingSourceHandoffs,
+          pendingSourceReleaseSlots:f.pendingSourceReleaseSlots,
           bufferedBootstrapBytes:f.bufferedBootstrapBytes,
           maxViewerQueueBytes:f.maxViewerQueueBytes,
           sourceReleaseStalls:f.sourceReleaseStalls,
