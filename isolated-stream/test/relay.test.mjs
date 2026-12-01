@@ -560,3 +560,50 @@ test('direct movie relay in-flight is counted and released when its HTTP request
   },{fetchImpl});
  }finally{releaseProvider?.()}
 });
+
+for(const stage of ['dns','provider-response','first-media']){
+ test('direct media cannot start after drain during '+stage,{timeout:5000},async()=>{
+  const {createServer}=await import('node:http');
+  let release,entered;
+  const gate=new Promise(r=>release=r);
+  const waiting=new Promise(r=>entered=r);
+  let lookups=0,calls=0,cancels=0;
+  const broker=createRelayBroker({sharedToken:shared,runtimeLeaseEnv:{},
+   allowIngress:async()=>true,acquireIngressHold:async()=>({ok:true,close:async()=>true}),
+   lookup:async()=>{
+    if(++lookups===2&&stage==='dns'){entered();await gate;}
+    return [{address:'93.184.216.34',family:4}];
+   },
+   fetchImpl:async()=>{
+    calls++;
+    if(stage==='provider-response'){entered();await gate;}
+    return new Response(new ReadableStream({
+     async pull(c){if(stage==='first-media'){entered();await gate;}c.enqueue(ts);},
+     cancel(){cancels++;}
+    }),{headers:{'content-type':'video/mp2t'}});
+   }
+  });
+  const server=createServer((req,res)=>{
+   if(req.url?.startsWith('/internal/relay-grants'))void broker.issue(req,res);
+   else void broker.relay(req,res);
+  });
+  server.listen(0,'127.0.0.1');await once(server,'listening');
+  const origin='http://127.0.0.1:'+server.address().port;
+  try{
+   const grant=await issue(origin,{kind:'movie',sourceUrl:'https://allowed.example/movie/u/p/3.ts'});
+   assert.equal(grant.status,201);
+   const token=await grant.json();
+   const request=fetch(origin+token.path,{signal:AbortSignal.timeout(3500)});
+   await waiting;
+   const draining=broker.drain();release();
+   const response=await request;
+   assert.equal(response.status,503);
+   assert.equal((await response.json()).code,'relay_draining');
+   await draining;
+   assert.equal(calls,stage==='dns'?0:1);
+   assert.equal(cancels,stage==='dns'?0:1);
+   assert.equal(broker.stats().pendingIngressHolds,0);
+   assert.equal(broker.stats().activeDirectMediaClients,0);
+  }finally{release();void broker.drain();server.closeAllConnections();await new Promise(r=>server.close(r));}
+ });
+}
