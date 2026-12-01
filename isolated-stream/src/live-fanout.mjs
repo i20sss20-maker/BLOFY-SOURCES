@@ -146,7 +146,7 @@ export function createLiveFanout({
   initialTransientRetries=0,redirectSourceOrigin='',onEvent=()=>{},
   lateJoinReplayBytes=256*1024,lateJoinReplayAgeMs=3000,reconnectDiscontinuity=false,replayEvidence=false,adaptiveFlapPacing=false,smartBootstrap=false,outputClockEvidence=false,keyframeBootstrap=false,
   maxViewerQueueBytes=2*1024*1024,acquireIngressHold=createRelayIngressHold(),
-  experimentalRemuxFactory=null,experimentalRemuxSourceScope=null,extendedRecovery=false,progressAwarePacing=false
+  experimentalRemuxFactory=null,experimentalRemuxSourceScope=null,extendedRecovery=false,progressAwarePacing=false,experimentalResetAfterRecoveryGapMs=null
 }={}){
   if(!Number.isInteger(maxFeeds)||maxFeeds<1||maxFeeds>64||
      !Number.isInteger(maxViewersPerFeed)||maxViewersPerFeed<1||maxViewersPerFeed>512||
@@ -168,6 +168,14 @@ export function createLiveFanout({
     throw new Error('fanout_capacity_invalid');
   if(typeof extendedRecovery!=='boolean')throw new Error('fanout_extended_recovery_invalid');
   if(typeof progressAwarePacing!=='boolean')throw new Error('fanout_progress_pacing_invalid');
+  // Lab injection only: never enabled by relay-broker/environment. The
+  // measured transport gap is NOT decoded live latency. Compare this forced
+  // response reset with retained HTTP in real players before exposing a flag.
+  if(experimentalResetAfterRecoveryGapMs!==null&&(!Number.isInteger(experimentalResetAfterRecoveryGapMs)||
+      experimentalResetAfterRecoveryGapMs<100||experimentalResetAfterRecoveryGapMs>120000||
+      !reconnectOnUpstreamEnd||experimentalRemuxFactory!==null))
+    throw new Error('fanout_experimental_recovery_reset_invalid');
+  const viewerRecoveryGaps=new WeakMap();
   // Unscoped injection is lab-only. An explicitly scoped canary may keep
   // the normal global feed limit, but has just one reserved worker slot.
   const scopedRemux=experimentalRemuxSourceScope!==null;
@@ -220,7 +228,7 @@ export function createLiveFanout({
       maxMs:values.length?values[values.length-1]:null};
   }
   function event(row,kind,reason='',details=null){
-    const knownKinds=new Set(['connected','reconnecting','recovered','failed','idle','slow_viewer_disconnect']);
+    const knownKinds=new Set(['connected','reconnecting','recovered','failed','idle','slow_viewer_disconnect','experimental_recovery_viewer_reset']);
     if(!knownKinds.has(kind))return;
     const item={channel:row.channelNumber,kind,at:clock()};
     if(kind==='slow_viewer_disconnect'&&details){
@@ -228,6 +236,9 @@ export function createLiveFanout({
       item.incomingBytes=details.incomingBytes;
       item.viewers=row.viewers.size;
       item.maxLocalDeliveryDelayMs=row.maxLocalDeliveryDelayMs||0;
+    }
+    if(kind==='experimental_recovery_viewer_reset'&&details){
+      item.transportGapMs=details.transportGapMs;item.cumulativeTransportGapMs=details.cumulativeTransportGapMs;
     }
     if(allowedReasons.has(reason))item.reason=reason;
     // Retain a bounded diagnostic snapshot even after a channel goes idle.
@@ -264,6 +275,7 @@ export function createLiveFanout({
     peakViewersOnOneFeed:0,viewerLimitRejections:0,totalViewerLimitRejections:0,peakTotalViewers:0,
     maxInputChunkBytes:0,maxQueuedAtSlowDisconnectBytes:0,
     initialRetries:0,reconnectRecovered:0,sourceOutages:0,
+    recoveryTransportGapSamples:0,maxRecoveryTransportGapMs:0,experimentalRecoveryViewerResets:0,
     lateJoinReplays:0,lateJoinReplayBytes:0,
     viewerProgressGraceWaits:0,viewerPaceWaits:0,viewerPaceWaitMs:0,maxViewerPaceWaitMs:0,viewerPaceBudgetExhausted:0,staleBootstrapChunksSkipped:0,reconnectDiscontinuityMarkedPids:0,reconnectDiscontinuityInsertedPackets:0,discardedPartialTsBytes:0,adaptiveFlapBackoffs:0,bootstrapAlignmentSkipped:0,bootstrapAlignmentTrimmedBytes:0,keyframeBootstrapSelections:0,keyframeBootstrapFallbacks:0,keyframeBootstrapTrimmedBytes:0,experimentalRemuxWorkersStarted:0,experimentalRemuxFailures:0,experimentalRemuxOutputBytes:0,experimentalRemuxInputResumes:0,experimentalRemuxOutputStalls:0};
   // Fixed allowlist of diagnostic categories. Never report upstream URL,
@@ -798,6 +810,28 @@ export function createLiveFanout({
           // TS program/codec after reconnect.
           row.recentChunks=[];row.recentBytes=0;
           const previousDeliveryAt=row.lastMediaAt;
+          if(reopening&&previousDeliveryAt!==null){
+            const gap=clock()-previousDeliveryAt;
+            if(Number.isFinite(gap)&&gap>=0){
+              counters.recoveryTransportGapSamples++;
+              counters.maxRecoveryTransportGapMs=Math.max(counters.maxRecoveryTransportGapMs,gap);
+              row.lastRecoveryTransportGapMs=gap;
+              // Only reset viewers already receiving the retired session.
+              // Never drop arbitrary TS bytes or open another provider GET.
+              if(experimentalResetAfterRecoveryGapMs!==null){
+                for(const viewer of [...row.viewers]){
+                  const v=viewerRecoveryGaps.get(viewer);
+                  if(!v||v.joinedAt>previousDeliveryAt||!viewer.headersSent||viewer.destroyed||viewer.writableEnded)continue;
+                  v.gapMs=Math.min(Number.MAX_SAFE_INTEGER,v.gapMs+gap);
+                  if(v.gapMs>=experimentalResetAfterRecoveryGapMs){
+                    counters.experimentalRecoveryViewerResets++;
+                    event(row,'experimental_recovery_viewer_reset','',{transportGapMs:gap,cumulativeTransportGapMs:v.gapMs});
+                    row.viewers.delete(viewer);viewer.destroy();
+                  }
+                }
+              }
+            }
+          }
           if(row.sourceStarts===1)event(row,'connected');
           // Viewers retain their HTTP response during a permitted sequential
           // upstream reconnect, preventing an automatic full-screen exit.
@@ -1114,6 +1148,7 @@ export function createLiveFanout({
     }
     if(row.idleTimer){clearTimeout(row.idleTimer);row.idleTimer=null;}
     row.viewers.add(res);
+    if(experimentalResetAfterRecoveryGapMs!==null)viewerRecoveryGaps.set(res,{joinedAt:clock(),gapMs:0});
     counters.viewersAccepted++;
     counters.peakTotalViewers=Math.max(counters.peakTotalViewers,totalViewers+1);
     counters.peakViewersOnOneFeed=Math.max(counters.peakViewersOnOneFeed,row.viewers.size);
@@ -1149,6 +1184,7 @@ export function createLiveFanout({
     quotaScope:'one_media_process',crossReplicaQuotaGuaranteed:false,
     sourceCollisionEvidence:liveAccountCollisionEvidence(feeds.values()),
     progressAwarePacingEnabled:progressAwarePacing,
+    experimentalRecoveryResetEnabled:experimentalResetAfterRecoveryGapMs!==null,
     cooldownFeeds:[...cooldowns.values()].filter(v=>v.retryAt>clock()).length,
     ...counters,failureReasons:{...failureReasons},
     mediaLatency:{scope:'shared_ts_transport_only',decodedVideoVerified:false,
@@ -1163,6 +1199,7 @@ export function createLiveFanout({
       lastUpstreamEnd:row.lastUpstreamEnd?{...row.lastUpstreamEnd}:null,
       lastUpstreamMediaDurationMs:row.lastUpstreamMediaDurationMs??null,
       lastRetryDelayMs:row.lastRetryDelayMs??null,
+      lastRecoveryTransportGapMs:row.lastRecoveryTransportGapMs??null,
       viewerPaceWaitMs:Math.round(row.viewerPaceWaitMs||0),
       maxLocalDeliveryDelayMs:row.maxLocalDeliveryDelayMs||0,
       lastUpstreamReadAgeMs:row.lastUpstreamReadAt==null?null:Math.max(0,clock()-row.lastUpstreamReadAt),
