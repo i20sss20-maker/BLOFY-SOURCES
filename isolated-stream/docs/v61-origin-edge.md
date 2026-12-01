@@ -82,3 +82,15 @@ one inter-engine GET, one licensed upstream GET, unauthorized access and epoch
 revocation. The test substitutes TLS transport and a central owner response;
 real TLS, gateway-issued authorization/catalog integration, host deployment and
 150-device acceptance are not proven by it. Existing ingress hold semantics remain.
+
+## Increment 7: gateway catalog and viewer capability
+Opt-in runtime can now use a bounded origin-only catalog registry and scoped
+30-second gateway viewer capabilities, instead of synthetic callbacks.
+The existing gateway must authorize the subscriber, catalog and licensed
+rights first, then register the resolved source only at the current origin.
+Stable public gateway IDs are retained; the internal content ID is a keyed
+mapping of source scope, gateway ID and exact resolved upstream URL.
+No customer credentials or provider URLs are sent to the edge. Mapping
+registration uses a distinct gateway credential and existing public URL guard;
+quota/redirect restrictions remain conservative within a generation.
+Production gateway issuance, config and test integration are still pending.
