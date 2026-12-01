@@ -1,4 +1,8 @@
 import {alignedTsBootstrap,keyframeBootstrapSuffix} from './live-fanout.mjs';
+import {createTsPacketFramer} from './ts-packet-framer.mjs';
+import {createTsContinuityMonitor} from './ts-continuity-monitor.mjs';
+import {createTsClockProbe} from './ts-clock-probe.mjs';
+import {createTsJoinBootstrap} from './ts-join-bootstrap.mjs';
 const ID=/^[a-z0-9][a-z0-9-]{0,47}$/;
 const CONTENT=/^[A-Za-z0-9_-]{1,128}$/;
 const SECRET=/^[A-Za-z0-9_-]{32,128}$/;
@@ -16,11 +20,11 @@ function fail(res,status,code){
 export function createEdgeDistributor({localEdge,origins,getRoute,authorizeViewer,
  fetchImpl=fetch,maxFeeds=32,maxViewers=512,maxPerFeed=256,
  queueBytes=1024*1024,bootstrapBytes=256*1024,bootstrapAgeMs=1500,
- firstByteMs=8000,idleReadMs=10000,routeTimeoutMs=2000,clock=()=>performance.now()}={}){
+ firstByteMs=8000,idleReadMs=10000,routeTimeoutMs=2000,transportIntegrity=false,clock=()=>performance.now()}={}){
  const bounded=(v,min,max)=>Number.isSafeInteger(v)&&v>=min&&v<=max;
  if(typeof localEdge!=='string'||!ID.test(localEdge)||!origins||typeof origins!=='object'||
     typeof getRoute!=='function'||typeof authorizeViewer!=='function'||typeof fetchImpl!=='function'||
-    typeof clock!=='function'||!bounded(maxFeeds,1,64)||!bounded(maxViewers,1,32768)||
+    typeof clock!=='function'||typeof transportIntegrity!=='boolean'||!bounded(maxFeeds,1,64)||!bounded(maxViewers,1,32768)||
     !bounded(maxPerFeed,1,512)||!bounded(queueBytes,65536,4194304)||
     !bounded(bootstrapBytes,564,1048576)||!bounded(bootstrapAgeMs,100,3000)||
     !bounded(firstByteMs,100,15000)||!bounded(idleReadMs,100,30000)||
@@ -42,7 +46,9 @@ export function createEdgeDistributor({localEdge,origins,getRoute,authorizeViewe
  const retiring=new Map();
  let closed=false,viewers=0;
  const counts={originRequests:0,accepted:0,denied:0,capacityDenied:0,
-  slowViewerDisconnects:0,originFailures:0};
+  slowViewerDisconnects:0,originFailures:0,joinBootstrapHits:0,joinBootstrapKeyframeHints:0};
+ const integrityTotals={sessions:0,framingFailures:0,packets:0,counterGaps:0,repeatedCounters:0,
+  transportErrors:0,signalledResets:0,initialDiscarded:0,partialBytes:0,pcrSamples:0,pcrBackward:0,pcrForward:0};
  function prune(row){
   const now=clock();
   while(row.tail.length&&(row.tailBytes>bootstrapBytes||
@@ -65,7 +71,7 @@ export function createEdgeDistributor({localEdge,origins,getRoute,authorizeViewe
    row.viewers.delete(res);viewers--;
    if(!res.destroyed&&!res.writableEnded)fail(res,503,'edge_origin_unavailable');
   }
-  row.tail=[];row.tailBytes=0;
+  row.tail=[];row.tailBytes=0;row.joinCache?.clear();
  }
  function write(row,res,bytes){
   if(res.destroyed||res.writableEnded){detach(row,res);return}
@@ -84,6 +90,10 @@ export function createEdgeDistributor({localEdge,origins,getRoute,authorizeViewe
  }
  async function pump(row,route,peer){
   let reader;
+  const framer=transportIntegrity?createTsPacketFramer():null;
+  const continuity=framer?createTsContinuityMonitor():null;
+  const pcr=framer?createTsClockProbe():null;
+  if(pcr)pcr.beginSession();
   try{
    deadline(row,firstByteMs);counts.originRequests++;
    const response=await fetchImpl(peer.base+'/internal/v6/edge-media/'+row.content,{
@@ -100,11 +110,18 @@ export function createEdgeDistributor({localEdge,origins,getRoute,authorizeViewe
     const part=await reader.read();
     if(part.done||row.controller.signal.aborted)break;
     if(!part.value?.length)continue;
-    deadline(row,idleReadMs);
+    // Reset media deadline only after complete framed media is available.
     // Bound retained bootstrap even when origin returns a large chunk.
-    const bytes=Buffer.from(part.value);
-    const tail=Buffer.from(bytes.subarray(Math.max(0,bytes.length-bootstrapBytes)));
-    row.tail.push({bytes:tail,at:clock()});row.tailBytes+=tail.length;prune(row);
+    const raw=Buffer.from(part.value);
+    const bytes=framer?framer.push(raw):raw;
+    if(!bytes.length)continue;
+    deadline(row,idleReadMs);
+    continuity?.push(bytes);pcr?.push(bytes,clock());
+    if(row.joinCache)row.joinCache.push(bytes);
+    else{
+     const tail=Buffer.from(bytes.subarray(Math.max(0,bytes.length-bootstrapBytes)));
+     row.tail.push({bytes:tail,at:clock()});row.tailBytes+=tail.length;prune(row);
+    }
     for(const res of [...row.viewers]){
      for(let offset=0;offset<bytes.length&&row.viewers.has(res);offset+=16384)
       write(row,res,bytes.subarray(offset,offset+16384));
@@ -112,6 +129,13 @@ export function createEdgeDistributor({localEdge,origins,getRoute,authorizeViewe
    }
   }catch{if(!row.controller.signal.aborted)counts.originFailures++}
   finally{
+   if(framer){
+    const f=framer.finish(),c=continuity.summary(),p=pcr.summary();
+    integrityTotals.sessions++;integrityTotals.framingFailures+=Number(f.failed);
+    for(const key of ['packets','counterGaps','repeatedCounters','transportErrors','signalledResets'])integrityTotals[key]+=c[key];
+    integrityTotals.initialDiscarded+=f.initialDiscarded;integrityTotals.partialBytes+=f.partialBytes;
+    integrityTotals.pcrSamples+=p.samples;integrityTotals.pcrBackward+=p.backwardWithin;integrityTotals.pcrForward+=p.forwardWithin;
+   }
    clearTimeout(row.timer);stop(row);
    if(reader){try{await reader.cancel()}catch{}finally{try{reader.releaseLock()}catch{}}}
    if(retiring.get(row.content)===row)retiring.delete(row.content);
@@ -162,7 +186,8 @@ export function createEdgeDistributor({localEdge,origins,getRoute,authorizeViewe
    let fresh=false;
    if(!row){
     row={content,origin:route.origin,epoch:route.epoch,controller:new AbortController(),
-     viewers:new Set(),tail:[],tailBytes:0,timer:null};
+     viewers:new Set(),tail:[],tailBytes:0,timer:null,
+     joinCache:transportIntegrity?createTsJoinBootstrap({maxBytes:bootstrapBytes,maxAgeMs:bootstrapAgeMs,clock}):null};
     feeds.set(content,row);fresh=true;
    }
    row.viewers.add(res);viewers++;counts.accepted++;
@@ -170,8 +195,11 @@ export function createEdgeDistributor({localEdge,origins,getRoute,authorizeViewe
    res.once('close',()=>detach(row,res));res.once('finish',()=>detach(row,res));
    if(!fresh){
     prune(row);
-    const aligned=alignedTsBootstrap(row.tail.map(x=>x.bytes));
-    const bootstrap=keyframeBootstrapSuffix(aligned).bytes;
+    const snapshot=row.joinCache?row.joinCache.snapshot():null;
+    const aligned=snapshot?null:alignedTsBootstrap(row.tail.map(x=>x.bytes));
+    const bootstrap=snapshot?snapshot.bytes:keyframeBootstrapSuffix(aligned).bytes;
+    if(bootstrap.length)counts.joinBootstrapHits++;
+    if(snapshot?.keyframeHint)counts.joinBootstrapKeyframeHints++;
     for(let offset=0;offset<bootstrap.length&&row.viewers.has(res);offset+=16384)
      write(row,res,bootstrap.subarray(offset,offset+16384));
    }else void pump(row,route,peers.get(route.origin));
@@ -186,6 +214,7 @@ export function createEdgeDistributor({localEdge,origins,getRoute,authorizeViewe
   for(const row of [...feeds.values()])stop(row);
  }
  return Object.freeze({handle,close,stats:()=>({...counts,activeFeeds:feeds.size,viewers,
-  pendingAdmissions:admissions.size,retiringFeeds:retiring.size,bufferedBytes:[...feeds.values()].reduce((n,r)=>n+r.tailBytes,0),
+  pendingAdmissions:admissions.size,retiringFeeds:retiring.size,bufferedBytes:[...feeds.values()].reduce((n,r)=>n+(r.joinCache?r.joinCache.stats().bytes:r.tailBytes),0),
+  integrity:{enabled:transportIntegrity,completed:{...integrityTotals},decodedVideoVerified:false},
   providerConnectionsOpened:0,closed})});
 }

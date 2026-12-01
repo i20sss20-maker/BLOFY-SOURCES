@@ -21,5 +21,6 @@ export function readV6RuntimeConfig(env=process.env){
   values.includes(grant)||values.some(s=>Buffer.from(s).equals(Buffer.from(grant,'hex'))))
   throw Error('v6_runtime_credentials_invalid');
  return {localEngine,peerBase:ORIGINS[peer],incomingPeerSecret,outgoingPeerSecret,
-  ownerToken,grantKey:Buffer.from(grant,'hex'),gatewayCatalog:{gatewaySecret,mappingKey,viewerKey}};
+  ownerToken,grantKey:Buffer.from(grant,'hex'),gatewayCatalog:{gatewaySecret,mappingKey,viewerKey},
+  edgeOptions:{transportIntegrity:env.BLOFY_V6_TS_TRANSPORT_INTEGRITY==='1'}};
 }
