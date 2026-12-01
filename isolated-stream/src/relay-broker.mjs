@@ -124,7 +124,11 @@ export function createRelayBroker({
   let finishDrain;
   const ingressDrained=new Promise(resolve=>{finishDrain=resolve;});
   function checkDrain(){
-    if(draining&&pendingIngressHolds===0)finishDrain({unconfirmedIngressReleases});
+    if(draining&&pendingIngressHolds===0&&activeDirectRequests===0)finishDrain({unconfirmedIngressReleases});
+  }
+  function finishDirectRequest(){
+    activeDirectRequests--;
+    checkDrain();
   }
   function ingressSettled(confirmed){
     pendingIngressHolds--;
@@ -132,7 +136,7 @@ export function createRelayBroker({
     checkDrain();
   }
   async function acquireTrackedHold(){
-    if(!runtimeLease.allows())return {ok:false};
+    if(draining||!runtimeLease.allows())return {ok:false};
     pendingIngressHolds++;
     let hold;
     try{hold=await acquireIngressHold();}catch{
@@ -152,7 +156,7 @@ export function createRelayBroker({
       });
       return closing;
     }};
-    if(!runtimeLease.allows()){void tracked.close();return {ok:false};}
+    if(draining||!runtimeLease.allows()){void tracked.close();return {ok:false};}
     return tracked;
   }
   const directControllers=new Set();
@@ -297,9 +301,9 @@ export function createRelayBroker({
     // idle orphan recovery must not restart during any of these operations.
     activeDirectRequests++;
     const ingressHold=await acquireTrackedHold();
-    if(!ingressHold?.ok){activeDirectRequests--;return rejectDrain(res);}
+    if(!ingressHold?.ok){finishDirectRequest();if(!res.destroyed&&!res.writableEnded)return rejectDrain(res);return;}
     if(draining||req.aborted||res.destroyed||res.writableEnded){
-      try{await ingressHold.close().catch(()=>{});}finally{activeDirectRequests--;}
+      try{await ingressHold.close().catch(()=>{});}finally{finishDirectRequest();}
       if(!res.destroyed&&!res.writableEnded)return rejectDrain(res);
       return;
     }
@@ -486,7 +490,7 @@ export function createRelayBroker({
       if(upstream?.body&&!upstream.bodyUsed){try{await upstream.body.cancel()}catch{}}
       // The registered local request ended; provider-wide release remains an
       // independent check. A lost close acknowledgement leaves a durable hold.
-      try{await ingressHold.close().catch(()=>{});}finally{activeDirectRequests--;}
+      try{await ingressHold.close().catch(()=>{});}finally{finishDirectRequest();}
     }
   }
   function drain(){
