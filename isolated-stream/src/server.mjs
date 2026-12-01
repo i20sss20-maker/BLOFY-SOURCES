@@ -16,6 +16,7 @@ import {createVodPreviewBroker} from './vod-preview-broker.mjs';
 import {normalizePrivateRestreamOrigin} from './restream-engine-core.mjs';
 import {createRelayBroker} from './relay-broker.mjs';
 import {createV6OriginEdgeRuntime} from './v6-origin-edge-runtime.mjs';
+import {readV6RuntimeConfig} from './v6-runtime-config.mjs';
 import {createRelayIngressFence} from './engine-ingress-fence.mjs';
 import {createRelayIngressHold} from './engine-ingress-hold.mjs';
 import {relayMaintenanceActive,relayMaintenanceBlocks,drainObservation,relayRetired,retiredRelayBlocks} from './linode-relay-maintenance.mjs';
@@ -228,8 +229,7 @@ export function createStreamServer({
     providerUsername:process.env.BLOFY_ENGINE_PROVIDER_PILOT_USERNAME||''});
   const qualityMetrics=createEngineQualityMetrics();
   const handleEngineHdTest=createEngineHdTest({metrics:qualityMetrics});
-  // Deliberately no environment activation or default route. Only trusted
-  // composition can supply the V6 adapters; disabled installs are unchanged.
+  // No default route; opt-in configuration requires existing durable guards.
   const v6=v6OriginEdge===null?null:createV6OriginEdgeRuntime({...v6OriginEdge,broker:relayBroker});
   const app=http.createServer((req,res)=>{
     if(retiredRelayBlocks(req.url,retired)||relayMaintenanceBlocks(req.method,req.url,maintenance)){
@@ -435,6 +435,7 @@ if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href){
     adminToken:process.env.BLOFY_STREAM_ADMIN_TOKEN||'',
     operatorProxyToken:process.env.BLOFY_STREAM_OPERATOR_PROXY_TOKEN||'',
     relaySharedToken:process.env.BLOFY_STREAM_RELAY_SHARED_TOKEN||'',
+    v6OriginEdge:readV6RuntimeConfig(),
     sharedLiveEnabled:process.env.BLOFY_STREAM_SHARED_LIVE_ENABLED==='1',
     sharedLiveMaxFeeds:Number(process.env.BLOFY_STREAM_SHARED_LIVE_MAX_FEEDS||8),
     sharedLiveMaxViewersPerFeed:Number(process.env.BLOFY_STREAM_SHARED_LIVE_MAX_VIEWERS_PER_FEED||128),

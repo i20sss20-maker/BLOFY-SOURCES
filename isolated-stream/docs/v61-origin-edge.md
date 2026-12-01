@@ -94,3 +94,11 @@ No customer credentials or provider URLs are sent to the edge. Mapping
 registration uses a distinct gateway credential and existing public URL guard;
 quota/redirect restrictions remain conservative within a generation.
 Production gateway issuance, config and test integration are still pending.
+
+## Increment 8: explicit engine startup configuration
+Added an opt-in environment reader, disabled unless BLOFY_V6_ORIGIN_EDGE_ENABLED=1.
+Requires current ownership/fence/hold/runtime lease flags, cleanup journal path,
+shared fanout, separate secrets and fixed peer HTTPS origin. This is code only:
+no live environment variables or keys have been changed. Portal pilot code is
+in BLOFY-PLAYER-2.0 PR #1022 (535aa8d). Real journal permissions, TLS routing
+and credential provisioning must be verified before any eventual pilot.
