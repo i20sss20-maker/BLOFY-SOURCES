@@ -69,3 +69,16 @@ origin/edge components using those IDs (the earlier synthetic test IDs are fixtu
 Reject missing, stale, future, unknown or malformed state. No fallback to the old
 legacy response. No provider requests or mutation. Integration with the existing
 customer authorization and content routing still pending, no production mount.
+
+## Increment 6: composed engine runtime
+Compose the actual central owner reader, signed peer grants, origin handler and
+edge distributor under canonical hostbrr/linode IDs. The stream server exposes
+an explicitly injected opt-in runtime only, default null, without an environment
+switch or production bootstrap. The internal viewer path requires a trusted
+authorization callback; stable catalog lookup remains a trusted adapter.
+Shutdown closes V6 before draining the original relay broker. No provider
+fallback from standby. A two-loopback-server synthetic test checks 24 viewers,
+one inter-engine GET, one licensed upstream GET, unauthorized access and epoch
+revocation. The test substitutes TLS transport and a central owner response;
+real TLS, gateway-issued authorization/catalog integration, host deployment and
+150-device acceptance are not proven by it. Existing ingress hold semantics remain.
