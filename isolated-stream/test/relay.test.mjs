@@ -665,3 +665,18 @@ test('direct reader is unlocked after invalid first chunk or first read error',a
   }});
  }
 });
+
+test('empty first chunks do not reject a subsequent playable direct stream',async()=>{
+ const bytes=Buffer.alloc(188*3,0x11);
+ for(let i=0;i<bytes.length;i+=188)bytes[i]=0x47;
+ await host(async origin=>{
+  const grant=await issue(origin,{kind:'live',sourceUrl:'https://allowed.example/live/u/p/3.ts'});
+  assert.equal(grant.status,201);
+  const token=await grant.json();
+  const response=await fetch(origin+token.path);
+  assert.equal(response.status,200);
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()),bytes);
+ },{fetchImpl:async()=>new Response(new ReadableStream({
+  start(controller){controller.enqueue(new Uint8Array(0));controller.enqueue(new Uint8Array(0));controller.enqueue(bytes);controller.close();}
+ }),{headers:{'content-type':'video/mp2t'}})});
+});
