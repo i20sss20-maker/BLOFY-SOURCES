@@ -38,6 +38,6 @@ export function retiredRelayBlocks(url,active){
  if(active!==true)return false;
  try{
   const path=new URL(url||'/','http://localhost').pathname;
-  return path==='/internal/relay-grants'||path==='/relay'||path.startsWith('/relay/');
+  return path==='/internal/relay-grants'||path==='/relay'||path.startsWith('/relay/')||path.startsWith('/internal/v6/');
  }catch{return true}
 }

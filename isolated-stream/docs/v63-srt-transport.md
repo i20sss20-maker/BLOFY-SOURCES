@@ -102,3 +102,13 @@ No remote network address is accepted from the response. The stop receipt
 explicitly does not prove native closure or provider release. Tests exercise
 valid, malformed, stale and oversized responses. Runtime mounting, restricted
 cross-host UDP and actual fallback proof are still outstanding; no deploy.
+
+## Increment 10: optional runtime composition
+Composes private negotiation, registry, native worker supervisor, authorized
+origin sender and edge fetch into V6 runtime via explicit injected srtPilot.
+The normal environment configuration does not supply srtPilot, so HTTPS
+remains unchanged. Loopback-only pilot; no host UDP exposure or native binary
+in production image. The retired-relay guard now also blocks V6 internal
+routes. No automatic fallback on ambiguity. Remaining acceptance gates:
+restricted cross-host native address/port configuration, real host ACL and
+TLS tests, source-release proof, full V6 integration and final rollout.
