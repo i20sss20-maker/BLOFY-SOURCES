@@ -92,3 +92,13 @@ trusted worker factory. No-store responses; no user-selected remote address.
 Stop acknowledgement is explicitly not closure proof, and ambiguous errors
 cannot justify HTTPS fallback. Still required: real TLS client, endpoint
 wiring, restricted cross-host UDP, full source-release proof and tests.
+
+## Increment 9: pinned HTTPS negotiation client
+Previous negotiation-handler CI passed. Added strict HTTPS peer client with
+no redirects, bounded JSON and deadlines, session expiry/field checks and
+idempotent stop request. Unexpected responses with a known session ID trigger
+best-effort stop; unknown or ambiguous failures do not authorize fallback.
+No remote network address is accepted from the response. The stop receipt
+explicitly does not prove native closure or provider release. Tests exercise
+valid, malformed, stale and oversized responses. Runtime mounting, restricted
+cross-host UDP and actual fallback proof are still outstanding; no deploy.
