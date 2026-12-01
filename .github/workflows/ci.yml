@@ -107,6 +107,13 @@ jobs:
           timeout 30s node isolated-stream/qa/v63-srt-origin.mjs "$RUNNER_TEMP/srt-pipe"
           timeout 30s node isolated-stream/qa/v63-srt-edge.mjs "$RUNNER_TEMP/srt-pipe"
 
+  v63-srt-pilot-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -f isolated-stream/Dockerfile.srt-pilot -t blofy-srt-pilot-ci isolated-stream
+
   v67-multichannel-edge:
     runs-on: ubuntu-latest
     timeout-minutes: 3

@@ -1,0 +1,29 @@
+# Separate opt-in pilot image. The regular Dockerfile stays unchanged.
+FROM node:22-bookworm-slim AS srt-build
+RUN apt-get update && apt-get install -y --no-install-recommends g++ pkg-config libsrt-openssl-dev && rm -rf /var/lib/apt/lists/*
+COPY native/srt-pipe.cpp /src/srt-pipe.cpp
+RUN g++ -std=c++17 -O2 -pthread /src/srt-pipe.cpp -o /usr/local/bin/blofy-srt-pipe $(pkg-config --cflags --libs srt)
+
+FROM alpine:3.22 AS engine-fixtures
+RUN apk add --no-cache ffmpeg
+COPY src/generate-engine-hd-fixtures.sh /generate.sh
+RUN sh /generate.sh /fixtures
+
+FROM node:22-bookworm-slim
+WORKDIR /app
+ENV NODE_ENV=production
+ENV PORT=3000
+RUN apt-get update && apt-get install -y --no-install-recommends libsrt1.5-openssl && rm -rf /var/lib/apt/lists/*
+COPY --from=srt-build /usr/local/bin/blofy-srt-pipe /usr/local/bin/blofy-srt-pipe
+COPY package.json ./
+COPY src ./src
+COPY edge-function ./edge-function
+COPY read-replica ./read-replica
+COPY test ./test
+COPY qa/v63-srt-pipe.mjs ./qa/v63-srt-pipe.mjs
+COPY --from=engine-fixtures /fixtures /app/engine-fixtures
+RUN npm test
+USER node
+RUN node qa/v63-srt-pipe.mjs /usr/local/bin/blofy-srt-pipe
+EXPOSE 3000
+CMD ["node","src/server.mjs"]
