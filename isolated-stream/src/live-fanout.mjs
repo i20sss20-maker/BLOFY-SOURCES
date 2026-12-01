@@ -271,7 +271,7 @@ export function createLiveFanout({
         backwardAcross:p.backwardAcross,forwardAcross:p.forwardAcross,
         backwardWithin:p.backwardWithin,forwardWithin:p.forwardWithin,
         signalledDiscontinuities:p.signalledDiscontinuities,
-        lastBoundaryDeltaMs:p.lastBoundaryDeltaMs,maxBackwardAcrossMs:p.maxBackwardAcrossMs,maxForwardAcrossMs:p.maxForwardAcrossMs};
+        lastBoundaryDeltaMs:p.lastBoundaryDeltaMs,maxBackwardAcrossMs:p.maxBackwardAcrossMs,maxForwardAcrossMs:p.maxForwardAcrossMs,relativeProgress:p.relativeProgress};
     }
     recentEvents.unshift(item);
     if(recentEvents.length>32)recentEvents.length=32;
@@ -587,7 +587,7 @@ export function createLiveFanout({
     counters.maxInputChunkBytes=Math.max(counters.maxInputChunkBytes,chunk.length);
     counters.sourceBytesReceived+=chunk.length;
     // Observe the original source clock, before optional discontinuity signalling.
-    if(row.clockProbe){try{row.clockProbe.push(chunk)}catch{row.clockProbe=null}}
+    if(row.clockProbe){try{row.clockProbe.push(chunk,performance.now())}catch{row.clockProbe=null}}
     if(row.replayProbe){try{row.replayProbe.push(chunk)}catch{row.replayProbe=null}}
     if(row.discontinuity){
       const before=row.discontinuity.summary();
@@ -627,7 +627,7 @@ export function createLiveFanout({
   async function deliverOutputBurst(row,chunk,receivedAt){
     // Probe the post-adapter transport separately from the raw source.
     // This is not a decoded-video or client-delivery verification.
-    if(row.outputClockProbe){try{row.outputClockProbe.push(chunk)}catch{row.outputClockProbe=null}}
+    if(row.outputClockProbe){try{row.outputClockProbe.push(chunk,performance.now())}catch{row.outputClockProbe=null}}
     const sliceBytes=128*1024;
     // Share one pacing budget across an entire upstream chunk. Previously
     // every slice could wait another two seconds, delaying the live reader.
