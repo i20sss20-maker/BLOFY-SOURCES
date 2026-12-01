@@ -641,3 +641,27 @@ test('direct HEAD remains counted during admission, fetch and hold cleanup',{tim
   assert.equal(broker.stats().draining,true);
  }finally{admission.release();provider.release();cleanup.release();void broker.drain();server.closeAllConnections();await new Promise(r=>server.close(r));}
 });
+
+test('direct reader is unlocked after invalid first chunk or first read error',async()=>{
+ for(const stage of ['invalid-media','read-error']){
+  let upstream;
+  await host(async origin=>{
+   const grant=await issue(origin,{kind:'live',sourceUrl:'https://allowed.example/live/u/p/3.ts'});
+   assert.equal(grant.status,201);
+   const token=await grant.json();
+   const response=await fetch(origin+token.path);
+   assert.equal(response.status,502);
+   await response.text();
+   for(let i=0;i<100&&upstream.body.locked;i++)await new Promise(r=>setTimeout(r,5));
+   assert.equal(upstream.body.locked,false);
+  },{fetchImpl:async()=>{
+   upstream=new Response(new ReadableStream({
+    start(controller){
+     if(stage==='read-error')controller.error(Error('fixture read failure'));
+     else {controller.enqueue(Buffer.from('not media'));controller.close();}
+    }
+   }),{headers:{'content-type':'video/mp2t'}});
+   return upstream;
+  }});
+ }
+});
