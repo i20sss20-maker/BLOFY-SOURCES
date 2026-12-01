@@ -75,11 +75,25 @@ def compare(before,after):
         result[name]={"state":"same_process","metricsDelta":{k:delta(a["metrics"],b["metrics"],k) for k in ("upstreamReconnects","sourceOutages","slowViewerDisconnects","sourceReleaseStalls")},
             "matchingChannels":rows}
     return result
+def self_test():
+    compile(REMOTE,"remote-health","exec")
+    a={"ok":True,"instance":"test","metrics":{"upstreamReconnects":2},"channels":[{"channel":1,"viewers":1,"sourceStarts":1,"reconnects":0,"clock":{"backwardAcross":0},"maxLocalDeliveryDelayMs":0}]}
+    b={"ok":True,"instance":"test","metrics":{"upstreamReconnects":3},"channels":[{"channel":1,"viewers":2,"sourceStarts":2,"reconnects":1,"clock":{"backwardAcross":1},"maxLocalDeliveryDelayMs":12}]}
+    result=compare({"HostBrr":a,"Linode":a},{"HostBrr":b,"Linode":dict(b,instance="restarted")})
+    assert result["HostBrr"]["metricsDelta"]["upstreamReconnects"]==1
+    assert result["HostBrr"]["matchingChannels"][0]["viewersAfter"]==2
+    assert result["HostBrr"]["matchingChannels"][0]["pcrBackwardAcrossDelta"]==1
+    assert result["Linode"]["state"]=="unavailable_or_process_changed"
+    assert delta({"x":4},{"x":1},"x") is None
+    print("Paired screen collector self-test passed (no SSH or media requests).")
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--self-test",action="store_true")
     parser.add_argument("--key",type=pathlib.Path,default=pathlib.Path.home()/".ssh"/"blofy_engine_v2")
     parser.add_argument("--output",type=pathlib.Path,default=pathlib.Path.home()/("blofy-paired-"+datetime.datetime.now().strftime("%Y%m%d-%H%M%S")+".json"))
     args=parser.parse_args()
+    if args.self_test: self_test();return
     if not args.key.is_file(): parser.error("existing SSH key file not found; specify --key")
     print("Start the dedicated authorized test channel on device A. Keep it running.")
     input("Press Enter to take the first snapshot: ")
