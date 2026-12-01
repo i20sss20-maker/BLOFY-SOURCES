@@ -22,3 +22,16 @@ Base: V6.0 candidate 39587cd8d7ac5660c3bd56f47117e839357e37e2. This is a draft, 
   slot release. Do not deploy until V6 final acceptance.
 
 Tests: node --test test/origin-edge-grants.test.mjs from isolated-stream.
+
+## Increment 2: origin media adapter
+Implemented an isolated internal HTTP origin handler with independent per-edge
+credentials, grant validation, bounded central owner reads, fresh ownership
+checks after catalog lookup, a capped session count and periodic epoch fencing
+for in-flight media. It delegates to the EXISTING relay broker fanout (not a
+second provider reader), retaining its ingress holds, URL policy and licensed
+quota. Synthetic HTTP tests exercise two streams sharing one provider GET,
+ownership revocation, bad credentials and unavailable authority. No public
+route is mounted. The production central authority, stable catalog resolver,
+TLS listener and edge-side distributor still require integration. Poll-based
+revocation is bounded by polling and authority timeout, not an instantaneous
+distributed fence; the existing runtime lease and central holds remain required.
