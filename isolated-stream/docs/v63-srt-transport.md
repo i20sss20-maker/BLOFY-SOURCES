@@ -59,3 +59,15 @@ Docker image. Pending: cross-host trusted endpoint/port allocation, TLS
 negotiation, existing authorized fanout binding, runtime read/egress
 deadlines and real host tests. EOF drain is not yet a production guarantee.
 No direct provider connection, provider credential, or customer data.
+
+## Increment 6: authorized origin media into native SRT
+Native pipe QA passed (105280 identical bytes, confirmed closure). New local
+adapter waits for receiver readiness, then consumes the existing authenticated
+origin media HTTP endpoint via loopback. Its TS framer and bounded read
+deadlines feed the native sender; ownership revocation aborts the HTTP body
+and child. Worker completion awaits both native closure and local HTTP cleanup.
+Origin broker independently retains its source hold and release protections.
+CI adds real native transport with a real origin handler and broker, synthetic
+provider body, one upstream fetch, and epoch revocation. Not yet tested on
+hosts or mounted in production; cross-host TLS negotiation, restricted UDP
+endpoints, edge receiver distribution and safe HTTPS fallback still remain.
