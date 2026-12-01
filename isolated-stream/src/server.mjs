@@ -286,6 +286,8 @@ export function createStreamServer({
         role:'media_plane',relayReady:!retired,customerTrafficEnabled:false,
         sharedLiveConfigured:snapshot.sharedLiveEnabled,
         activeDirectMediaClients:snapshot.activeDirectMediaClients,
+        activeDirectRequests:snapshot.activeDirectRequests,
+        draining:snapshot.draining,
         runtimeLease:snapshot.runtimeLease,
         pendingIngressHolds:snapshot.pendingIngressHolds,
         unconfirmedIngressReleases:snapshot.unconfirmedIngressReleases,
@@ -557,13 +559,16 @@ if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href){
       const snapshot=service.relayStats();
       if(snapshot?.sharedLiveEnabled!==true||
          process.env.BLOFY_STREAM_IDLE_FANOUT_RECOVERY_DISABLED==='1')return;
+      // Count direct requests before admission and until hold cleanup, not
+      // just GET responses currently carrying media. Never restart while
+      // an unrelated HEAD or download is awaiting its provider response.
       const decision=verifyStaleRelease(snapshot.fanout,
-        snapshot.activeDirectMediaClients);
+        snapshot.activeDirectRequests);
       if(!decision.restart)return;
       console.error('BLOFY_STREAM_LICENSED_SOURCE_RELEASE_RECOVERY',JSON.stringify({
         code:'orphaned_provider_release_requires_process_socket_close',
         pendingSourceHandoffs:snapshot.fanout.pendingSourceHandoffs,
-        activeFeeds:0,viewers:0,activeDirectMediaClients:0,
+        activeFeeds:0,viewers:0,activeDirectMediaClients:0,activeDirectRequests:0,
         reason:'only_after_15s_with_zero_customers',
         customerConnectionsInterrupted:false,
         providerQuotaBypassed:false
