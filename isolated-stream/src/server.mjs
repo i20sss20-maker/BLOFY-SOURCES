@@ -284,6 +284,13 @@ export function createStreamServer({
       const report=summarizeMediaHour(streamOps.snapshot());
       return safeResponse(res,report.ok?200:503,report);
     }
+    if(url.pathname==='/internal/v6-status'&&req.method==='GET'){
+      if(!relayBroker.enabled||!authorized(req.headers.authorization,relaySharedToken))
+        return safeResponse(res,401,{ok:false,code:'relay_not_authorized'});
+      return safeResponse(res,200,{ok:true,enabled:v6!==null,runtime:v6?.stats()??null,
+        sourceCapacity:sharedLiveCapacityReport(relayBroker.stats()),providerSlotVerified:false,
+        realPlaybackVerified:false});
+    }
     if(url.pathname==='/internal/relay-health'&&req.method==='GET'){
       if(!relayBroker.enabled||!authorized(req.headers.authorization,relaySharedToken))
         return safeResponse(res,401,{ok:false,code:'relay_not_authorized'});

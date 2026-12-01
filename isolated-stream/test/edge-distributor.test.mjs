@@ -138,3 +138,15 @@ test('V6.2 framed edge joins from contiguous whole-packet bootstrap without chan
   assert.equal(h.d.stats().integrity.completed.packets,6);
  },{transportIntegrity:true,bootstrapBytes:800});
 });
+
+test('V6.5 edge performance counters measure shared arrival and fanout separately',async()=>{
+ await harness(async h=>{
+  const a=h.reader(await h.open());await readPrefix(a,ts.length);
+  const b=h.reader(await h.open());await readPrefix(b,ts.length);
+  const p=h.d.stats().performance;
+  assert.equal(p.firstMediaSamples,1);assert.equal(p.mediaBytes,ts.length);
+  assert.equal(p.viewerBytesQueued,ts.length*2);assert.equal(p.peakViewers,2);
+  assert.equal(p.peakFeeds,1);assert.equal(p.viewerPlaybackVerified,false);
+  assert.equal(h.calls(),1);
+ });
+});
