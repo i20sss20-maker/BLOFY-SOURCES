@@ -210,6 +210,9 @@ export function createLiveFanout({
   // an ordinal per source feed (not source URL, account, token or IP).
   let feedSequence=0;
   const recentEvents=[];
+  // A busy feed can evict failures from the general 32-event ring. Keep a
+  // separate bounded incident ring, without media data or identities.
+  const recentIncidents=[];
   // Bounded, process-local measurements of transport bytes, NOT decoded video.
   const mediaLatency={startup:[],recovery:[]};
   function recordLatency(kind,since){
@@ -245,7 +248,7 @@ export function createLiveFanout({
     // Only numeric transport evidence; never the source URL or viewer identity.
     if((kind==='reconnecting'||kind==='recovered'||kind==='failed')&&row.lastUpstreamEnd)
       item.upstreamEnd={...row.lastUpstreamEnd};
-    if(kind==='reconnecting'||kind==='recovered'){
+    if(kind==='reconnecting'||kind==='recovered'||kind==='failed'){
       item.sourceStarts=row.sourceStarts;
       item.reconnects=row.reconnects;
       item.lastUpstreamMediaDurationMs=row.lastUpstreamMediaDurationMs??null;
@@ -262,6 +265,10 @@ export function createLiveFanout({
     }
     recentEvents.unshift(item);
     if(recentEvents.length>32)recentEvents.length=32;
+    if(['reconnecting','failed','slow_viewer_disconnect'].includes(kind)){
+      recentIncidents.unshift(item);
+      if(recentIncidents.length>64)recentIncidents.length=64;
+    }
     // Optional structured production log sink. Only the known fixed enums
     // and an ephemeral ordinal are transmitted; never the actual source URL.
     try{onEvent({...item})}catch{}
@@ -1190,7 +1197,7 @@ export function createLiveFanout({
     mediaLatency:{scope:'shared_ts_transport_only',decodedVideoVerified:false,
       windowMs:3600000,maxSamplesPerKind:64,
       admissionToFirstBytes:latencySummary('startup'),lastBytesToRecoveredBytes:latencySummary('recovery')},
-    // Up to maxFeeds (64) active sources and only 32 recent incidents:
+    // Up to maxFeeds (64) active sources, 32 general events and 64 fault events:
     // no URLs, credentials, subscriber identifiers or IP addresses.
     channels:[...feeds.values()].map(row=>({
       channel:row.channelNumber,state:row.state,viewers:row.viewers.size,
@@ -1214,6 +1221,7 @@ export function createLiveFanout({
         hasAudioStream:false,decodedAudio:false}
     })),
     events:recentEvents.map(item=>({...item})),
+    recentIncidents:recentIncidents.map(item=>({...item})),
     maxFeeds,maxViewersPerFeed,maxTotalViewers,maxViewerQueueBytes,
     pendingSourceHandoffs:pendingSourceReleases.size,
     lateJoinReplayLimitBytes:lateJoinReplayBytes,
