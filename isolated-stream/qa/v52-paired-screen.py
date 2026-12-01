@@ -30,10 +30,12 @@ def main():
         row=ints(c,("channel","viewers","sourceStarts","reconnects","maxLocalDeliveryDelayMs","lastMediaAgeMs","lastUpstreamReadAgeMs","lastRecoveryTransportGapMs"))
         row["clock"]=ints(c.get("transportClock") or {},ck)
         row["outputClock"]=ints(c.get("outputTransportClock") or {},ck)
+        row["inputProgress"]=ints((c.get("transportClock") or {}).get("relativeProgress") or {},("samples","resets","maxDeficitMs","maxSurplusMs"))
+        row["outputProgress"]=ints((c.get("outputTransportClock") or {}).get("relativeProgress") or {},("samples","resets","maxDeficitMs","maxSurplusMs"))
         channels.append(row)
     incidents=[]
     for ev in (f.get("recentIncidents") or f.get("events") or [])[:64]:
-        if ev.get("kind") not in ("reconnecting","failed","slow_viewer_disconnect"): continue
+        if ev.get("kind") not in ("reconnecting","failed","slow_viewer_disconnect","viewer_write_failed","viewer_transport_error"): continue
         item=ints(ev,("channel","at","queuedBytes","incomingBytes","lastUpstreamMediaDurationMs","maxLocalDeliveryDelayMs"))
         item["kind"]=ev["kind"]
         item["end"]=ints(ev.get("upstreamEnd") or {},("status","declaredBytes","receivedBytes","redirectHops"))
@@ -81,7 +83,8 @@ def compare(before,after):
                 "pcrBackwardAcrossDelta":delta(p["clock"],c["clock"],"backwardAcross"),
                 "maxLocalDeliveryDelayMs":c["maxLocalDeliveryDelayMs"],
                 "lastBoundaryDeltaMs":c["clock"].get("lastBoundaryDeltaMs"),
-                "maxBackwardAcrossMs":c["clock"].get("maxBackwardAcrossMs")})
+                "maxBackwardAcrossMs":c["clock"].get("maxBackwardAcrossMs"),
+                "inputRelativeProgress":c.get("inputProgress"),"outputRelativeProgress":c.get("outputProgress")})
         result[name]={"state":"same_process","metricsDelta":{k:delta(a["metrics"],b["metrics"],k) for k in ("upstreamReconnects","sourceOutages","slowViewerDisconnects","sourceReleaseStalls")},
             "matchingChannels":rows}
     return result
