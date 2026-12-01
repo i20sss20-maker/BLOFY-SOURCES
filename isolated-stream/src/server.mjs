@@ -281,6 +281,14 @@ export function createStreamServer({
     if(url.pathname==='/internal/relay-health'&&req.method==='GET'){
       if(!relayBroker.enabled||!authorized(req.headers.authorization,relaySharedToken))
         return safeResponse(res,401,{ok:false,code:'relay_not_authorized'});
+      // Keep routine authenticated reachability checks independent of the
+      // size of incident history and per-channel telemetry. The existing
+      // detailed endpoint remains available to the on-demand operator tools.
+      if(url.searchParams.get('detail')==='summary'){
+        return safeResponse(res,200,{ok:true,service:'BLOFY-STREAM',
+          role:'media_plane',relayReady:!retired&&!maintenance,
+          customerTrafficEnabled:false,detail:'summary'});
+      }
       const snapshot=relayBroker.stats(),f=snapshot.fanout;
       return safeResponse(res,200,{ok:true,service:'BLOFY-STREAM',
         role:'media_plane',relayReady:!retired,customerTrafficEnabled:false,
