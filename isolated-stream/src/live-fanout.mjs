@@ -361,7 +361,7 @@ export function createLiveFanout({
     row.controller.abort();
     if(reason==='idle')event(row,'idle');
     for(const viewer of row.viewers){
-      if(!viewer.destroyed&&!viewer.writableEnded)viewer.end();
+      if(!viewer.destroyed&&!viewer.writableEnded)viewerOperation(row,viewer,()=>viewer.end());
     }
     row.viewers.clear();row.state=reason;
     row.recentChunks=[];row.recentBytes=0;
@@ -397,8 +397,8 @@ export function createLiveFanout({
   }
   // A synchronous write failure belongs to this response, not the shared
   // upstream. Retire only that viewer; never log arbitrary error text.
-  function writeViewer(row,viewer,chunk){
-    try{viewer.write(chunk);return true;}
+  function viewerOperation(row,viewer,operation){
+    try{operation();return true;}
     catch{
       counters.viewerWriteFailures++;
       event(row,'viewer_write_failed');
@@ -407,6 +407,7 @@ export function createLiveFanout({
       return false;
     }
   }
+  function writeViewer(row,viewer,chunk){return viewerOperation(row,viewer,()=>viewer.write(chunk));}
   function replayRecent(row,viewer){
     if(row.state!=='ready'||viewer.destroyed||viewer.writableEnded)return;
     pruneRecent(row,clock());
@@ -437,7 +438,8 @@ export function createLiveFanout({
         counters.slowViewerDisconnects++;
         counters.maxQueuedAtSlowDisconnectBytes=Math.max(counters.maxQueuedAtSlowDisconnectBytes,viewer.writableLength);
         event(row,'slow_viewer_disconnect','',{queuedBytes:viewer.writableLength,incomingBytes:chunk.length});
-        if(!viewer.destroyed)viewer.destroy();
+        row.viewers.delete(viewer);
+        if(!viewer.destroyed){try{viewer.destroy()}catch{}}
         return;
       }
       if(!writeViewer(row,viewer,chunk))return;
@@ -489,7 +491,7 @@ export function createLiveFanout({
         counters.maxQueuedAtSlowDisconnectBytes=Math.max(counters.maxQueuedAtSlowDisconnectBytes,viewer.writableLength);
         event(row,'slow_viewer_disconnect','',{queuedBytes:viewer.writableLength,incomingBytes:chunk.length});
         row.viewers.delete(viewer);
-        if(!viewer.destroyed)viewer.destroy();
+        if(!viewer.destroyed){try{viewer.destroy()}catch{}}
         continue;
       }
       // write() returning false only signals backpressure, not a dropped
@@ -723,7 +725,7 @@ export function createLiveFanout({
     try{
       try{hold=await acquireIngressHold()}catch{}
       if(!hold?.ok){
-        for(const viewer of row.viewers){if(!viewer.headersSent&&!viewer.destroyed&&!viewer.writableEnded){viewer.writeHead(503,{'retry-after':'3','cache-control':'no-store'});viewer.end('fanout_ingress_unavailable')}}
+        for(const viewer of row.viewers){if(!viewer.headersSent&&!viewer.destroyed&&!viewer.writableEnded){viewerOperation(row,viewer,()=>{viewer.writeHead(503,{'retry-after':'3','cache-control':'no-store'});viewer.end('fanout_ingress_unavailable')})}}
         return;
       }
       if(experimentalRemuxFactory!==null&&(!scopedRemux||row.licensedSourceId===remuxScope)){
@@ -733,8 +735,8 @@ export function createLiveFanout({
         if(scopedRemux&&scopedWorkerReserved){
           for(const viewer of row.viewers){
             if(!viewer.headersSent&&!viewer.destroyed&&!viewer.writableEnded){
-              viewer.writeHead(503,{'retry-after':'3','cache-control':'no-store'});
-              viewer.end('fanout_remux_canary_busy');
+              viewerOperation(row,viewer,()=>{viewer.writeHead(503,{'retry-after':'3','cache-control':'no-store'});
+              viewer.end('fanout_remux_canary_busy');});
             }
           }
           return;
@@ -902,7 +904,7 @@ export function createLiveFanout({
                   if(v.gapMs>=experimentalResetAfterRecoveryGapMs){
                     counters.experimentalRecoveryViewerResets++;
                     event(row,'experimental_recovery_viewer_reset','',{transportGapMs:gap,cumulativeTransportGapMs:v.gapMs});
-                    row.viewers.delete(viewer);viewer.destroy();
+                    row.viewers.delete(viewer);try{viewer.destroy()}catch{}
                   }
                 }
               }
@@ -916,10 +918,11 @@ export function createLiveFanout({
           // A single initial packet does not prove the provider is healthy.
           // Preserve exponential cool-down across short 1-2s flap loops.
           for(const viewer of row.viewers){
-            if(!viewer.headersSent)viewer.writeHead(200,{
+            if(viewer.destroyed||viewer.writableEnded){row.viewers.delete(viewer);continue;}
+            if(!viewer.headersSent)viewerOperation(row,viewer,()=>viewer.writeHead(200,{
               'content-type':'video/mp2t','cache-control':'no-store',
               'referrer-policy':'no-referrer','x-frame-options':'DENY',
-              'x-content-type-options':'nosniff'});
+              'x-content-type-options':'nosniff'}));
           }
           // A split first TS packet may be buffered by the adapter. Do not
           // report recovery until actual media was queued for a viewer.
@@ -1004,11 +1007,13 @@ export function createLiveFanout({
               event(row,'failed',reason);
             }
             for(const viewer of row.viewers){
-              if(!viewer.headersSent){
-                viewer.writeHead(502,{'content-type':'application/json',
-                  'cache-control':'no-store'});
-                viewer.end('{"ok":false,"code":"fanout_source_unavailable"}');
-              }else if(!viewer.destroyed)viewer.end();
+              if(viewer.destroyed||viewer.writableEnded)continue;
+              viewerOperation(row,viewer,()=>{
+                if(!viewer.headersSent){
+                  viewer.writeHead(502,{'content-type':'application/json','cache-control':'no-store'});
+                  viewer.end('{"ok":false,"code":"fanout_source_unavailable"}');
+                }else viewer.end();
+              });
             }
           }
         }finally{
@@ -1246,10 +1251,9 @@ export function createLiveFanout({
     });
     res.once('close',onClose);
     if(row.state==='ready'){
-      res.writeHead(200,{'content-type':'video/mp2t','cache-control':'no-store',
+      if(viewerOperation(row,res,()=>res.writeHead(200,{'content-type':'video/mp2t','cache-control':'no-store',
         'referrer-policy':'no-referrer','x-frame-options':'DENY',
-        'x-content-type-options':'nosniff'});
-      replayRecent(row,res);
+        'x-content-type-options':'nosniff'})))replayRecent(row,res);
     }
     if(row.state==='starting'&&!row.pumpStarted&&
       row.viewers.size>=minViewersToStart){
