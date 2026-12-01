@@ -191,8 +191,9 @@ export function createRelayBroker({
       allowCrossOriginFrom=specified.origin;
   }catch{}
   function prune(){
+    const now=clock();
     for(const [id,row] of tickets){
-      if(row.expiresAt<=clock()||row.uses>=5)tickets.delete(id);
+      if(row.expiresAt<=now||row.uses>=5)tickets.delete(id);
     }
     // Never silently evict a valid active capability when capacity is full.
     // An attacker must not force other subscribers to lose valid tickets.
@@ -223,6 +224,9 @@ export function createRelayBroker({
       return respond(res,400,{ok:false,code});
     }
     if(draining||!runtimeLease.allows()||!await allowIngress()||draining||!runtimeLease.allows())return rejectDrain(res);
+    // The issuing gateway may have abandoned its request during DNS or
+    // admission. Do not retain a capability it can no longer receive.
+    if(req.aborted||res.destroyed||res.writableEnded)return;
     prune();
     if(tickets.size>=maxTickets){
       quota.capacityRejected++;
@@ -274,6 +278,7 @@ export function createRelayBroker({
     if(!runtimeLease.allows()||!await allowIngress()||draining||!runtimeLease.allows())return rejectDrain(res);
     // Recheck after the asynchronous gate call, since concurrent redemption
     // or drain may have removed this capability in the meantime.
+    if(req.aborted||res.destroyed||res.writableEnded)return;
     if(tickets.get(match[1])!==row||row.expiresAt<=clock()||row.uses>=5)return respond(res,410,{ok:false,code:'relay_ticket_expired'});
     row.uses++;
     if(row.uses>=5)tickets.delete(match[1]);
@@ -500,7 +505,11 @@ export function createRelayBroker({
       try{const result=await drain();console.warn('BLOFY_RELAY_RUNTIME_LEASE_REVOKED',JSON.stringify({unconfirmedIngressReleases:result.unconfirmedIngressReleases}));}
       finally{clearTimeout(deadline);terminateRuntime()}
     }});
-  return {enabled,issue,relay,drain,stats:()=>({enabled,activeTickets:tickets.size,runtimeLease:runtimeLease.status(),
+  return {enabled,issue,relay,drain,stats:()=>{
+    // Expired capabilities do not count as outstanding admissions, even
+    // during a quiet period with no new grant issuance.
+    prune();
+    return {enabled,activeTickets:tickets.size,runtimeLease:runtimeLease.status(),
     sharedLiveEnabled,activeDirectMediaClients,activeDirectRequests,draining,pendingIngressHolds,unconfirmedIngressReleases,fanout:fanout.stats(),
     security:{grantsIssued:quota.grantsIssued,
       issuerAuthDenied:quota.issuerAuthDenied,
@@ -508,5 +517,5 @@ export function createRelayBroker({
       capacityRejected:quota.capacityRejected,
       maxTickets,maxIssuesPerSecond,maxIssuesPerMinute},
     relayFailureTotal:Object.values(failureCounts).reduce((a,b)=>a+b,0),
-    relayFailureCounts:{...failureCounts}})};
+    relayFailureCounts:{...failureCounts}};}};
 }
