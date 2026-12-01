@@ -4,7 +4,7 @@ import http from 'node:http';
 import {once,EventEmitter} from 'node:events';
 import {PassThrough} from 'node:stream';
 import {createRelayBroker,relayViewerQueueLimit} from '../src/relay-broker.mjs';
-import {createLiveFanout,relayRetryDelayMs,relayOutageDelayMs,liveAccountCollisionEvidence,relayViewerPaceDeadline,relayFlapDelayMs,alignedTsBootstrap,keyframeBootstrapSuffix} from '../src/live-fanout.mjs';
+import {createLiveFanout,relayRetryDelayMs,relayOutageDelayMs,liveAccountCollisionEvidence,relayViewerPaceDeadline,relayFlapDelayMs,relayFlapStreak,alignedTsBootstrap,keyframeBootstrapSuffix} from '../src/live-fanout.mjs';
 
 test('concurrent feed retries are staggered and remain bounded',()=>{
   assert.equal(relayRetryDelayMs(1,1,1),250);
@@ -2156,4 +2156,21 @@ test('viewer write error does not reconnect source or interrupt healthy viewer',
   assert.ok(s.recentIncidents.some(e=>e.kind==='viewer_write_failed'));
   assert.ok(!JSON.stringify(s).includes('private viewer error'));
  }finally{broker.close()}
+});
+
+test('adaptive pacing detects mixed short transient flaps without penalizing a recovered source',()=>{
+ let streak=0;
+ streak=relayFlapStreak(streak,'fanout_upstream_ended',12000,200);
+ assert.equal(streak,1);assert.equal(relayFlapDelayMs(100,streak),100);
+ streak=relayFlapStreak(streak,'other_transport',11000,200);
+ streak=relayFlapStreak(streak,'fanout_read_idle_timeout',14000,200);
+ assert.equal(streak,3);assert.equal(relayFlapDelayMs(100,streak),500);
+ streak=relayFlapStreak(streak,'provider_unavailable',null,503);
+ assert.equal(streak,4);
+ assert.equal(relayFlapStreak(streak,'provider_denied',null,403),4);
+ assert.equal(relayFlapStreak(streak,'provider_unavailable',null,404),4);
+ for(let i=0;i<20;i++)streak=relayFlapStreak(streak,'other_transport',10000,200);
+ assert.equal(streak,6);assert.equal(relayFlapDelayMs(100,streak),2000);
+ assert.equal(relayFlapStreak(streak,'fanout_upstream_ended',60000,200),0);
+ assert.equal(relayFlapStreak(0,'relay_private_origin',null,null),0);
 });
