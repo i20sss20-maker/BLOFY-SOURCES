@@ -46,7 +46,9 @@ export function createEdgeDistributor({localEdge,origins,getRoute,authorizeViewe
  const retiring=new Map();
  let closed=false,viewers=0;
  const counts={originRequests:0,accepted:0,denied:0,capacityDenied:0,
-  slowViewerDisconnects:0,originFailures:0,joinBootstrapHits:0,joinBootstrapKeyframeHints:0};
+  slowViewerDisconnects:0,originFailures:0,unconfirmedOriginCleanup:0,joinBootstrapHits:0,joinBootstrapKeyframeHints:0};
+ const perf={firstMediaSamples:0,firstMediaTotalMs:0,firstMediaMaxMs:0,firstMediaTimeouts:0,
+  idleTimeouts:0,mediaBytes:0,viewerBytesQueued:0,peakViewers:0,peakFeeds:0,peakViewerQueueBytes:0};
  const integrityTotals={sessions:0,framingFailures:0,packets:0,counterGaps:0,repeatedCounters:0,
   transportErrors:0,signalledResets:0,initialDiscarded:0,partialBytes:0,pcrSamples:0,pcrBackward:0,pcrForward:0};
  function prune(row){
@@ -76,20 +78,21 @@ export function createEdgeDistributor({localEdge,origins,getRoute,authorizeViewe
  function write(row,res,bytes){
   if(res.destroyed||res.writableEnded){detach(row,res);return}
   // Never pause the origin for one slow viewer. No unbounded userland queue.
+  perf.peakViewerQueueBytes=Math.max(perf.peakViewerQueueBytes,res.writableLength+bytes.length);
   if(res.writableLength+bytes.length>queueBytes){
    counts.slowViewerDisconnects++;detach(row,res);res.destroy();return
   }
   try{
    if(!res.headersSent)res.writeHead(200,headers);
-   res.write(bytes);
+   res.write(bytes);perf.viewerBytesQueued+=bytes.length;
   }catch{detach(row,res);res.destroy()}
  }
  function deadline(row,ms){
   clearTimeout(row.timer);
-  row.timer=setTimeout(()=>row.controller.abort(),ms);row.timer.unref?.();
+  row.timer=setTimeout(()=>{if(row.firstMediaAt===null)perf.firstMediaTimeouts++;else perf.idleTimeouts++;stop(row)},ms);row.timer.unref?.();
  }
  async function pump(row,route,peer){
-  let reader;
+  let reader,readerTerminal=false;
   const framer=transportIntegrity?createTsPacketFramer():null;
   const continuity=framer?createTsContinuityMonitor():null;
   const pcr=framer?createTsClockProbe():null;
@@ -107,14 +110,19 @@ export function createEdgeDistributor({localEdge,origins,getRoute,authorizeViewe
    }
    reader=response.body.getReader();
    while(!row.controller.signal.aborted){
-    const part=await reader.read();
-    if(part.done||row.controller.signal.aborted)break;
+    let part;
+    try{part=await reader.read()}catch(error){readerTerminal=true;throw error}
+    if(part.done){readerTerminal=true;break}
+    if(row.controller.signal.aborted)break;
     if(!part.value?.length)continue;
     // Reset media deadline only after complete framed media is available.
     // Bound retained bootstrap even when origin returns a large chunk.
     const raw=Buffer.from(part.value);
     const bytes=framer?framer.push(raw):raw;
     if(!bytes.length)continue;
+    if(row.firstMediaAt===null){row.firstMediaAt=clock();const elapsed=Math.max(0,row.firstMediaAt-row.startedAt);
+     perf.firstMediaSamples++;perf.firstMediaTotalMs+=elapsed;perf.firstMediaMaxMs=Math.max(perf.firstMediaMaxMs,elapsed)}
+    perf.mediaBytes+=bytes.length;
     deadline(row,idleReadMs);
     continuity?.push(bytes);pcr?.push(bytes,clock());
     if(row.joinCache)row.joinCache.push(bytes);
@@ -137,7 +145,9 @@ export function createEdgeDistributor({localEdge,origins,getRoute,authorizeViewe
     integrityTotals.pcrSamples+=p.samples;integrityTotals.pcrBackward+=p.backwardWithin;integrityTotals.pcrForward+=p.forwardWithin;
    }
    clearTimeout(row.timer);stop(row);
-   if(reader){try{await reader.cancel()}catch{}finally{try{reader.releaseLock()}catch{}}}
+   let cleanupConfirmed=true;
+   if(reader){try{if(!readerTerminal)await reader.cancel()}catch{cleanupConfirmed=false}finally{try{reader.releaseLock()}catch{cleanupConfirmed=false}}}
+   if(!cleanupConfirmed){counts.unconfirmedOriginCleanup++;return}
    if(retiring.get(row.content)===row)retiring.delete(row.content);
   }
  }
@@ -186,11 +196,11 @@ export function createEdgeDistributor({localEdge,origins,getRoute,authorizeViewe
    let fresh=false;
    if(!row){
     row={content,origin:route.origin,epoch:route.epoch,controller:new AbortController(),
-     viewers:new Set(),tail:[],tailBytes:0,timer:null,
+     viewers:new Set(),tail:[],tailBytes:0,timer:null,startedAt:clock(),firstMediaAt:null,
      joinCache:transportIntegrity?createTsJoinBootstrap({maxBytes:bootstrapBytes,maxAgeMs:bootstrapAgeMs,clock}):null};
-    feeds.set(content,row);fresh=true;
+    feeds.set(content,row);perf.peakFeeds=Math.max(perf.peakFeeds,feeds.size);fresh=true;
    }
-   row.viewers.add(res);viewers++;counts.accepted++;
+   row.viewers.add(res);viewers++;counts.accepted++;perf.peakViewers=Math.max(perf.peakViewers,viewers);
    res.on('error',()=>{detach(row,res);if(!res.destroyed)res.destroy()});
    res.once('close',()=>detach(row,res));res.once('finish',()=>detach(row,res));
    if(!fresh){
@@ -215,6 +225,8 @@ export function createEdgeDistributor({localEdge,origins,getRoute,authorizeViewe
  }
  return Object.freeze({handle,close,stats:()=>({...counts,activeFeeds:feeds.size,viewers,
   pendingAdmissions:admissions.size,retiringFeeds:retiring.size,bufferedBytes:[...feeds.values()].reduce((n,r)=>n+(r.joinCache?r.joinCache.stats().bytes:r.tailBytes),0),
+  performance:{...perf,firstMediaAverageMs:perf.firstMediaSamples?Math.round(perf.firstMediaTotalMs/perf.firstMediaSamples):null,
+   measuresServerMediaArrival:true,viewerPlaybackVerified:false},
   integrity:{enabled:transportIntegrity,completed:{...integrityTotals},decodedVideoVerified:false},
   providerConnectionsOpened:0,closed})});
 }

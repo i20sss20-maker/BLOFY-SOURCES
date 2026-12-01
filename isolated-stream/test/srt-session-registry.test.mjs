@@ -52,3 +52,14 @@ test('V6.3 hung authority check times out and does not admit a session',async()=
  assert.equal(await r.reserve({authenticatedEdge:'linode',content:'channel_42',grant:'x',latencyMs:400}),null);
  assert.equal(r.stats().occupied,0);r.close();
 });
+
+test('V6 active negotiation confirmation rechecks owner, rejects retired sessions and stale generations',async()=>{
+ const {r,request,flip}=fixture(),a=await r.reserve(request());
+ await r.start({sessionId:a.sessionId,authenticatedEdge:'linode'});
+ assert.equal(await r.confirmActiveSession(a.sessionId,'linode',7),true);
+ assert.equal(await r.confirmActiveSession(a.sessionId,'linode',8),false);
+ flip();
+ assert.equal(await r.confirmActiveSession(a.sessionId,'linode',7),false);
+ assert.equal(r.stats().retiring,1);assert.equal(r.stats().occupied,1);
+ assert.equal(r.ownsSession(a.sessionId,'linode'),true,'stop remains authenticated');
+});

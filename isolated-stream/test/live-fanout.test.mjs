@@ -875,9 +875,12 @@ for(const retirement of ['idle expiry','global eviction']){
    await until(()=>broker.stats().viewers===0);
    if(retirement==='global eviction'){
     const other=await fetch(base+'/other.ts',{signal:AbortSignal.timeout(5000)});
-    assert.equal(other.status,200);
-    const b=other.body.getReader();await b.read();await b.cancel();
-    await until(()=>broker.stats().viewers===0);
+    // V6 counts a retiring licensed connection against the process budget.
+    // Global eviction starts cleanup but must not immediately open a new feed.
+    assert.equal(other.status,503);
+    assert.equal(await other.text(),'fanout_capacity_reached');
+    assert.equal(calls.filter(n=>n==='other.ts').length,0);
+    assert.equal(broker.stats().occupiedFeedSlots,1);
    }
    await until(()=>oldCancelStarted);
    assert.equal(broker.stats().pendingSourceHandoffs,1);
