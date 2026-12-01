@@ -1995,3 +1995,41 @@ test('V5.2 recovery reset experiment is disabled by default and rejects unsafe c
   const broker=createLiveFanout();
   try{assert.equal(broker.stats().experimentalRecoveryResetEnabled,false);}finally{broker.close();}
 });
+
+test('V5.2 fault ring survives ordinary connection churn and remains bounded',{timeout:20000},async()=>{
+ let now=1000,calls=0;
+ await service(async(base,broker)=>{
+   for(let i=0;i<70;i++){
+     const response=await fetch(base+'/live',{signal:AbortSignal.timeout(3000)});
+     assert.equal(response.status,502);
+     await response.text();
+     // Allow the async pump finally to release the row before the next GET.
+     for(let j=0;j<100&&broker.stats().activeFeeds;j++)
+       await new Promise(r=>setTimeout(r,5));
+     assert.equal(broker.stats().activeFeeds,0);
+     now+=1000;
+   }
+   let stats=broker.stats();
+   assert.equal(stats.recentIncidents.length,64);
+   assert.equal(stats.recentIncidents[0].channel,70);
+   assert.equal(stats.recentIncidents.at(-1).channel,7);
+   for(let i=0;i<35;i++){
+     const response=await fetch(base+'/live',{signal:AbortSignal.timeout(3000)});
+     assert.equal(response.status,200);
+     await response.arrayBuffer();
+     for(let j=0;j<100&&broker.stats().activeFeeds;j++)
+       await new Promise(r=>setTimeout(r,5));
+     assert.equal(broker.stats().activeFeeds,0);
+     now+=1000;
+   }
+   stats=broker.stats();
+   assert.equal(stats.events.length,32);
+   assert.equal(stats.recentIncidents.length,64);
+   assert.equal(stats.recentIncidents[0].channel,105);
+   assert.equal(stats.recentIncidents[0].upstreamEnd.reason,'fanout_upstream_ended');
+   assert.ok(stats.recentIncidents.some(x=>x.channel===70&&x.reason==='provider_denied'));
+   assert.doesNotMatch(JSON.stringify(stats.recentIncidents),/licensed\\.example|channel\\.ts/);
+ },{clock:()=>now,providerCooldownMs:20,maxProviderCooldownMs:20,
+    acquireIngressHold:async()=>({ok:true,close:async()=>true}),
+    fetchImpl:async()=>++calls<=70?new Response('denied',{status:403}):new Response(packet)});
+});
