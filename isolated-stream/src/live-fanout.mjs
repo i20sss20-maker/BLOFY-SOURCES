@@ -146,6 +146,44 @@ export function relayViewerPaceDeadline(row,now){
   return now+Math.max(0,2000-(row.viewerPaceWindowMs||0));
 }
 
+// One subscription per pending provider-release promise, not one retained
+// Promise.race callback per channel-zap request. A stuck release can remain
+// unresolved indefinitely; timed-out/closed viewer waiters must be removable.
+// This only cancels the local wait, never the source release fence.
+export function createPendingReleaseWaiter(){
+  const records=new WeakMap();
+  return function wait(pending,res,viewerGone,limitMs=1500){
+    if(viewerGone())return Promise.resolve(false);
+    let record=records.get(pending);
+    if(!record){
+      record={settled:null,waiters:new Set()};
+      records.set(pending,record);
+      const settle=ok=>{
+        record.settled=ok;
+        for(const notify of record.waiters)notify(ok);
+        record.waiters.clear();
+      };
+      void pending.then(()=>settle(true),()=>settle(false));
+    }
+    if(record.settled!==null)return Promise.resolve(record.settled);
+    return new Promise(resolve=>{
+      let finished=false,timer;
+      const finish=ok=>{
+        if(finished)return;
+        finished=true;clearTimeout(timer);
+        record.waiters.delete(finish);
+        res.off?.('close',onClose);
+        resolve(ok===true&&!viewerGone());
+      };
+      const onClose=()=>finish(false);
+      record.waiters.add(finish);
+      res.once?.('close',onClose);
+      timer=setTimeout(()=>finish(false),limitMs);
+      if(viewerGone())finish(false);
+    });
+  };
+}
+
 export function createLiveFanout({
   fetchImpl=fetch,lookup,maxFeeds=8,maxViewersPerFeed=128,maxTotalViewers=maxFeeds*maxViewersPerFeed,
   minViewersToStart=1,
@@ -1078,6 +1116,7 @@ export function createLiveFanout({
       closeFeed(row.key,'closed',row);
     }
   }
+  const waitForPendingRelease=createPendingReleaseWaiter();
   async function handle(req,res,sourceUrl,{allowProviderCdn=false,
     licensedSourceId=null,providerMaxConcurrentFeeds=null}={}){
     if(rejectDuringDrain(res))return;
@@ -1138,14 +1177,9 @@ export function createLiveFanout({
       const pending=pendingSourceReleases.get(sourceScope);
       if(pending){
         counters.sourceHandoffWaits++;
-        let timer;
-        const completed=await Promise.race([
-          pending.then(()=>true),
-          new Promise(resolve=>{timer=setTimeout(()=>resolve(false),1500);})
-        ]);
-        if(timer)clearTimeout(timer);
+        const completed=await waitForPendingRelease(pending,res,viewerGone);
         if(viewerGone()){counters.abandonedViewerRequests++;return;}
-    if(rejectDuringDrain(res))return;
+        if(rejectDuringDrain(res))return;
         // A concurrent eviction can add another release while we wait.
         if(!completed||(pendingSourceReleases.has(sourceScope)&&pendingSourceReleases.get(sourceScope)!==pending)){
           res.writeHead(503,{'retry-after':'1','cache-control':'no-store',
