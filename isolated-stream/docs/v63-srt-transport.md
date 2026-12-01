@@ -21,3 +21,16 @@ With 400 ms latency, the SRT receiver must recover every one of 200 messages
 byte-for-byte and the sender must report positive retransmissions. This is a
 bounded laboratory test, not a claim about real network loss rates, burst
 loss, host jitter or latency. No proxy or port is deployed to either host.
+
+## Increment 3: authenticated SRT session lifecycle contract
+Native impairment QA passed: 200/200 messages, 263200 exact bytes, one
+injected loss, one reordered pair and two retransmissions. Added a private
+session registry using the existing signed origin-edge grant and authoritative
+owner epoch. Generates a random per-session passphrase, limits occupied
+sessions, allows a single worker start, and aborts on ownership revocation.
+Active/retiring slots are not freed by a timer: trusted worker closure
+confirmation is required. This is a control-plane module, not yet a mounted
+TLS endpoint or native SRT sender/receiver. Actual runtime must authenticate
+peer first, periodically revalidate ownership, bound owner read/worker
+deadlines, keep keys out of argv/logs, and retain original source holds.
+No socket, port, service or production flag changed.
