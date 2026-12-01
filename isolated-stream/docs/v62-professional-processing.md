@@ -33,3 +33,13 @@ recording, timestamps changed or duplicate insertion for existing viewers.
 Keyframe selection is only the existing TS hint; it is not decoder proof.
 New unit tests cover trimming/expiry/backing-memory isolation and an HTTP
 edge integration test exercises split chunks and late joins. No deployment.
+
+## Increment 4: decoded-media acceptance gate
+A dedicated CI job generates three-second H.264 and HEVC fixtures, each with
+two distinct AAC audio tracks tagged Arabic and English. The actual framer,
+continuity monitor, PCR probe and join cache process irregular split chunks.
+Require byte-identical framed output, identical decoded frame hashes and
+PCM hashes for both audio tracks, unchanged codec/track metadata, no counter
+gaps, and a contiguous cached suffix. This is a generated-media test, not
+an IPTV provider test, real television test, 4K load claim or proof of
+decoder startup from the cached suffix alone. No production changes.
