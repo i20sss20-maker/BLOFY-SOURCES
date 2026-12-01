@@ -97,6 +97,13 @@ jobs:
         run: |
           g++ -std=c++17 -O2 -pthread isolated-stream/qa/v63-srt-loopback.cpp -o "$RUNNER_TEMP/v63-srt" $(pkg-config --cflags --libs srt)
           timeout 20s "$RUNNER_TEMP/v63-srt"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Native supervised pipe transport
+        run: |
+          g++ -std=c++17 -O2 -pthread isolated-stream/native/srt-pipe.cpp -o "$RUNNER_TEMP/srt-pipe" $(pkg-config --cflags --libs srt)
+          timeout 25s node isolated-stream/qa/v63-srt-pipe.mjs "$RUNNER_TEMP/srt-pipe"
 
   continuity-v5-review-package:
     if: github.event_name == 'pull_request' && (github.head_ref == 'qa/stream-continuity-v5-20261130' || github.head_ref == 'qa/engine-v5-1-continuity-20261201' || github.head_ref == 'qa/engine-v5-2-pacing-isolation-20261201')

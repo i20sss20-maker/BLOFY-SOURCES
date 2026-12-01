@@ -46,3 +46,16 @@ return a stop/completed contract, and independently bound native startup and
 shutdown. This is tested with simulated workers, not actual native media
 transport. No TLS negotiation route, SRT media worker, or live configuration
 has been mounted. Original source quota/hold enforcement remains separate.
+
+## Increment 5: real native supervised pipe transport candidate
+Previous supervisor CI passed. A native libsrt sender and receiver transfer
+whole TS packet groups through pipes with per-session enforced encryption;
+keys are passed via inherited fd 3, never argv/environment. Node wraps
+native startup deadlines, cancellation and confirmed child close. CI
+exercises registry -> supervisor -> native sender -> native receiver with
+105280 exact synthetic bytes, then verifies slot closure. The native
+candidate is deliberately loopback-only, not deployed or in the production
+Docker image. Pending: cross-host trusted endpoint/port allocation, TLS
+negotiation, existing authorized fanout binding, runtime read/egress
+deadlines and real host tests. EOF drain is not yet a production guarantee.
+No direct provider connection, provider credential, or customer data.
