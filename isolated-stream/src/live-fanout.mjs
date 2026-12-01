@@ -253,6 +253,8 @@ export function createLiveFanout({
   // connection can take a moment to close. Never open the replacement
   // one-slot channel until the previous provider stream is released.
   const pendingSourceReleases=new Map();
+  const retiringLicensedSlots=()=>[...pendingSourceReleases.values()].reduce((n,rows)=>n+rows.size,0);
+  const occupiedFeedSlots=()=>feeds.size+retiringLicensedSlots();
   // One change notification per source set, shared by all waiting viewers.
   // No Promise.race listeners retained on permanently stalled releases.
   const sourceReleaseChanges=new WeakMap();
@@ -1259,14 +1261,17 @@ export function createLiveFanout({
       // During rapid channel zapping, old feeds remain alive for idleMs
       // after their last viewer leaves. Reclaim ONLY those idle feeds if
       // the pool is full. Never evict a stream serving real viewers.
-      if(feeds.size>=maxFeeds){
+      if(occupiedFeedSlots()>=maxFeeds&&feeds.size>=maxFeeds){
         for(const [oldKey,oldRow] of feeds){
-          if(oldRow.viewers.size===0&&oldRow.idleTimer)
+          if(oldRow.viewers.size===0&&oldRow.idleTimer){
             closeFeed(oldKey,'idle',oldRow);
-          if(feeds.size<maxFeeds)break;
+            // Retiring a licensed feed does not immediately free capacity.
+            // Never evict multiple idle feeds for one unconfirmed slot.
+            break;
+          }
         }
       }
-      if(feeds.size>=maxFeeds){
+      if(occupiedFeedSlots()>=maxFeeds){
         counters.capacityRejections++;
         res.writeHead(503,{'retry-after':'3'});res.end('fanout_capacity_reached');return;
       }
@@ -1376,7 +1381,8 @@ export function createLiveFanout({
     maxFeeds,maxViewersPerFeed,maxTotalViewers,maxViewerQueueBytes,
     pendingSourceHandoffs:pendingSourceReleases.size,
     sourceCoreVersion:'6.0',
-    pendingSourceReleaseSlots:[...pendingSourceReleases.values()].reduce((n,rows)=>n+rows.size,0),
+    pendingSourceReleaseSlots:retiringLicensedSlots(),
+    occupiedFeedSlots:occupiedFeedSlots(),
     reservedLicensedFeedSlots:[...feeds.values()].filter(row=>row.licensedSourceId).length+
       [...pendingSourceReleases.values()].reduce((n,rows)=>n+rows.size,0),
     lateJoinReplayLimitBytes:lateJoinReplayBytes,

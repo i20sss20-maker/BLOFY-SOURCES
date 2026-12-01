@@ -12,10 +12,10 @@ async function until(fn){
  while(Date.now()-start<5000){if(fn())return;await new Promise(r=>setTimeout(r,10))}
  throw Error('v6_source_core_timeout');
 }
-async function harness(callback,{idleMs=30,quota=3}={}){
+async function harness(callback,{idleMs=30,quota=3,maxFeeds=8}={}){
  let releaseA,releaseB;
  const calls=[];
- const fanout=createLiveFanout({maxFeeds:8,idleMs,firstByteTimeoutMs:5000,
+ const fanout=createLiveFanout({maxFeeds,idleMs,firstByteTimeoutMs:5000,
   readIdleTimeoutMs:10000,lookup:async()=>[{address:'8.8.8.8',family:4}],
   fetchImpl:async url=>{
    const name=new URL(url).pathname.slice(1);
@@ -134,4 +134,22 @@ test('V6 lower quota on same-channel join constrains later admissions without ev
   assert.equal(fanout.stats().viewers,2);
   assert.equal(fanout.stats().reservedLicensedFeedSlots,1);
  });
+});
+
+test('V6 process feed budget counts unresolved licensed retirements across capacity admissions',{timeout:12000},async()=>{
+ await harness(async({open,fanout,calls,releaseA})=>{
+  const a=await open('a');assert.equal(a.status,200);
+  await a.body.cancel();
+  await until(()=>fanout.stats().pendingSourceReleaseSlots===1);
+  assert.equal(fanout.stats().occupiedFeedSlots,1);
+  const b=await open('b');assert.equal(b.status,200);
+  assert.equal(fanout.stats().occupiedFeedSlots,2);
+  const blocked=await open('c');assert.equal(blocked.status,503);
+  assert.equal(await blocked.text(),'fanout_capacity_reached');
+  assert.deepEqual(calls,['a','b']);
+  releaseA();await until(()=>fanout.stats().pendingSourceReleaseSlots===0);
+  const c=await open('c');assert.equal(c.status,200);
+  assert.equal(fanout.stats().occupiedFeedSlots,2);
+  assert.equal(fanout.stats().viewers,2);
+ },{quota:5,maxFeeds:2});
 });

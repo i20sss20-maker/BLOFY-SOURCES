@@ -6,7 +6,7 @@ export function sharedLiveCapacityReport(snapshot){
  const fields=['activeFeeds','viewers','upstreamSessionsOpened','viewersAccepted',
   'peakViewersOnOneFeed','peakTotalViewers','maxTotalViewers','maxFeeds','totalViewerLimitRejections','viewerLimitRejections','slowViewerDisconnects','maxViewersPerFeed','maxViewerQueueBytes','maxInputChunkBytes','maxQueuedAtSlowDisconnectBytes',
   'sourceLimitRejections','capacityRejections','cooldownRejections','sourceHandoffWaits',
-  'pendingSourceHandoffs','upstreamReconnects','reconnectRecovered','reconnectExhaustions',
+  'pendingSourceHandoffs','pendingSourceReleaseSlots','reservedLicensedFeedSlots','occupiedFeedSlots','upstreamReconnects','reconnectRecovered','reconnectExhaustions',
   'sourceOutages','sourceReleaseStalls','sourceBytesReceived','viewerBytesQueued'];
  const counters=Object.fromEntries(fields.map(k=>[k,count(f[k])]));
  const channels=Array.isArray(f.channels)?f.channels.slice(0,64):[];
