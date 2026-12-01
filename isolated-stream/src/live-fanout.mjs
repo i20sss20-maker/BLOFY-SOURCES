@@ -240,7 +240,7 @@ export function createLiveFanout({
       maxMs:values.length?values[values.length-1]:null};
   }
   function event(row,kind,reason='',details=null){
-    const knownKinds=new Set(['connected','reconnecting','recovered','failed','idle','slow_viewer_disconnect','viewer_write_failed','experimental_recovery_viewer_reset']);
+    const knownKinds=new Set(['connected','reconnecting','recovered','failed','idle','slow_viewer_disconnect','viewer_write_failed','viewer_transport_error','experimental_recovery_viewer_reset']);
     if(!knownKinds.has(kind))return;
     const item={channel:row.channelNumber,kind,at:clock()};
     if(kind==='slow_viewer_disconnect'&&details){
@@ -275,7 +275,7 @@ export function createLiveFanout({
     }
     recentEvents.unshift(item);
     if(recentEvents.length>32)recentEvents.length=32;
-    if(['reconnecting','failed','slow_viewer_disconnect','viewer_write_failed'].includes(kind)){
+    if(['reconnecting','failed','slow_viewer_disconnect','viewer_write_failed','viewer_transport_error'].includes(kind)){
       recentIncidents.unshift(item);
       if(recentIncidents.length>64)recentIncidents.length=64;
     }
@@ -293,7 +293,7 @@ export function createLiveFanout({
     maxInputChunkBytes:0,maxQueuedAtSlowDisconnectBytes:0,
     initialRetries:0,reconnectRecovered:0,sourceOutages:0,
     recoveryTransportGapSamples:0,maxRecoveryTransportGapMs:0,experimentalRecoveryViewerResets:0,
-    viewerWriteFailures:0,
+    viewerWriteFailures:0,viewerTransportErrors:0,
     lateJoinReplays:0,lateJoinReplayBytes:0,bootstrapQueueBudgetSkips:0,
     viewerGroupPaceWaits:0,viewerGroupPaceWaitMs:0,viewerProgressGraceWaits:0,viewerPaceWaits:0,viewerPaceWaitMs:0,maxViewerPaceWaitMs:0,viewerPaceBudgetExhausted:0,staleBootstrapChunksSkipped:0,reconnectDiscontinuityMarkedPids:0,reconnectDiscontinuityInsertedPackets:0,discardedPartialTsBytes:0,adaptiveFlapBackoffs:0,bootstrapAlignmentSkipped:0,bootstrapAlignmentTrimmedBytes:0,keyframeBootstrapSelections:0,keyframeBootstrapFallbacks:0,keyframeBootstrapTrimmedBytes:0,experimentalRemuxWorkersStarted:0,experimentalRemuxFailures:0,experimentalRemuxOutputBytes:0,experimentalRemuxInputResumes:0,experimentalRemuxOutputStalls:0};
   // Fixed allowlist of diagnostic categories. Never report upstream URL,
@@ -1233,6 +1233,17 @@ export function createLiveFanout({
         row.idleTimer.unref?.();
       }
     };
+    // ServerResponse may emit an asynchronous socket/write error after a
+    // successful write(). Keep it local to this response, including while
+    // the source is waiting for data. Repeated errors remain harmless.
+    res.on('error',()=>{
+      if(row.viewers.has(res)){
+        counters.viewerTransportErrors++;
+        event(row,'viewer_transport_error');
+        onClose();
+      }
+      if(!res.destroyed){try{res.destroy()}catch{}}
+    });
     res.once('close',onClose);
     if(row.state==='ready'){
       res.writeHead(200,{'content-type':'video/mp2t','cache-control':'no-store',
