@@ -2250,3 +2250,30 @@ test('viewer header or end failure is isolated from healthy shared response and 
   }finally{broker.close()}
  }
 });
+
+test('abandoned source-release waiters detach without releasing the provider fence',async()=>{
+ const {createPendingReleaseWaiter}=await import('../src/live-fanout.mjs');
+ const wait=createPendingReleaseWaiter();
+ let release,subscriptions=0;
+ const pending=new Promise(r=>release=r);
+ const nativeThen=pending.then.bind(pending);
+ pending.then=(...args)=>{subscriptions++;return nativeThen(...args)};
+ const viewers=Array.from({length:100},()=>new EventEmitter());
+ const waits=viewers.map(v=>wait(pending,v,()=>false,500));
+ for(const v of viewers)v.emit('close');
+ assert.ok((await Promise.all(waits)).every(x=>x===false));
+ assert.ok(viewers.every(v=>v.listenerCount('close')===0));
+ const timedOut=new EventEmitter();
+ assert.equal(await wait(pending,timedOut,()=>false,10),false);
+ assert.equal(timedOut.listenerCount('close'),0);
+ assert.equal(subscriptions,1);
+ const fresh=new EventEmitter();
+ let completed=false;
+ const remaining=wait(pending,fresh,()=>false,500).then(ok=>{completed=true;return ok});
+ await Promise.resolve();
+ assert.equal(completed,false);
+ release();
+ assert.equal(await remaining,true);
+ assert.equal(fresh.listenerCount('close'),0);
+ assert.equal(subscriptions,1);
+});
