@@ -397,7 +397,16 @@ export function createRelayBroker({
       // long-running live stream after its first chunk arrives.
       const firstByteTimer=setTimeout(()=>
         controller.abort(new Error('relay_first_byte_timeout')),firstByteTimeoutMs);
-      try{first=await reader.read()}
+      try{
+        // Empty transport chunks are not media or a playback failure. Keep
+        // the original first-byte deadline and yield so abort timers can run.
+        for(;;){
+          controller.signal.throwIfAborted();
+          first=await reader.read();
+          if(first.done||first.value?.byteLength)break;
+          await new Promise(resolve=>setImmediate(resolve));
+        }
+      }
       catch{throw new Error(controller.signal.reason?.message==='relay_first_byte_timeout'
         ?'relay_first_byte_timeout':'relay_upstream_read_failed')}
       finally{clearTimeout(firstByteTimer)}
