@@ -4,6 +4,7 @@ import {createEdgeDistributor} from './edge-distributor.mjs';
 import {createV6OwnerReader} from './v6-owner-reader.mjs';
 import {createV6CatalogRegistry,v6ViewerAuthorized} from './v6-gateway-catalog.mjs';
 import {createV6SrtRuntime} from './v6-srt-runtime.mjs';
+import {createTransportRecovery} from './v6-transport-recovery.mjs';
 const MEDIA=/^\/internal\/v6\/edge-media\/([A-Za-z0-9_-]{1,128})$/;
 const VIEW=/^\/internal\/v6\/viewer\/([A-Za-z0-9_-]{1,128})$/;
 const engines=['hostbrr','linode'];
@@ -34,8 +35,9 @@ export function createV6OriginEdgeRuntime({localEngine,peerBase,incomingPeerSecr
   edgeSecrets:{[peer]:incomingPeerSecret},grants,readOwner,resolveContent,broker,clock});
  const srt=srtPilot===null?null:createV6SrtRuntime({...srtPilot,localEngine,peer,peerBase,
   incomingPeerSecret,outgoingPeerSecret,grants,readOwner,clock});
+ const recovery=srt?createTransportRecovery({enabled:true,srtFetch:srt.edgeFetch,httpsFetch:edgeFetch,readOwner,clock}):null;
  const edge=createEdgeDistributor({...edgeOptions,localEdge:localEngine,
-  origins:{[peer]:{base:peerBase,secret:outgoingPeerSecret}},authorizeViewer,fetchImpl:srt?srt.edgeFetch:edgeFetch,
+  origins:{[peer]:{base:peerBase,secret:outgoingPeerSecret}},authorizeViewer,fetchImpl:recovery?recovery.fetchMedia:edgeFetch,
   getRoute:async(content,{signal}={})=>{
    const owner=await readOwner({signal});
    if(!owner||signal?.aborted||owner.engineId!==peer)return null;
@@ -62,5 +64,5 @@ export function createV6OriginEdgeRuntime({localEngine,peerBase,incomingPeerSecr
   return true;
  }
  function close(){if(closed)return;closed=true;edge.close();srt?.close();origin.close();registry?.close()}
- return Object.freeze({handle,close,stats:()=>({localEngine,closed,origin:origin.stats(),edge:edge.stats(),srt:srt?.stats()??null})});
+ return Object.freeze({handle,close,stats:()=>({localEngine,closed,origin:origin.stats(),edge:edge.stats(),srt:srt?.stats()??null,recovery:recovery?.stats()??null})});
 }
