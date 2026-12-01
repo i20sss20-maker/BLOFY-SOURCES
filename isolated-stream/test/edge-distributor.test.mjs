@@ -122,3 +122,19 @@ test('V6.1 retiring origin request reserves its slot until cleanup settles', {ti
   }),{headers:{'content-type':'video/mp2t'}});
  }});
 });
+
+test('V6.2 framed edge joins from contiguous whole-packet bootstrap without changing existing viewer bytes',{timeout:12000},async()=>{
+ await harness(async h=>{
+  const a=h.reader(await h.open());assert.deepEqual(await readPrefix(a,ts.length),ts);
+  h.emit(nextTs.subarray(0,100));h.emit(nextTs.subarray(100));
+  assert.deepEqual(await readPrefix(a,nextTs.length),nextTs);
+  const b=h.reader(await h.open());
+  // 800 byte budget retains the last four packets, not the entire prior burst.
+  const expected=Buffer.concat([ts.subarray(376),nextTs]);
+  assert.deepEqual(await readPrefix(b,expected.length),expected);
+  assert.equal(h.calls(),1);assert.equal(h.d.stats().joinBootstrapHits,1);
+  await Promise.all([a.cancel(),b.cancel()]);
+  await until(()=>h.d.stats().integrity.completed.sessions===1);
+  assert.equal(h.d.stats().integrity.completed.packets,6);
+ },{transportIntegrity:true,bootstrapBytes:800});
+});

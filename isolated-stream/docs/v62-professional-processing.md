@@ -22,3 +22,14 @@ partial arrivals, renews the read deadline. Opt-in configuration uses
 BLOFY_V6_TS_TRANSPORT_INTEGRITY=1, off by default. No live flags changed.
 Real decoding, overhead and transport interruption behavior remain acceptance
 gates; no claim of measured improvements on customer streams.
+
+## Increment 3: bounded packet-aligned join bootstrap
+Previous CI passed core, Docker, synthetic decoder and real FFmpeg fixtures.
+The opt-in framed edge now retains a contiguous whole-packet recent suffix
+under both time and byte limits, rather than discarding whole oversized
+chunks unnecessarily. Existing viewers receive only new bytes; late viewers
+may receive a short contiguous bootstrap to current media. No rewind,
+recording, timestamps changed or duplicate insertion for existing viewers.
+Keyframe selection is only the existing TS hint; it is not decoder proof.
+New unit tests cover trimming/expiry/backing-memory isolation and an HTTP
+edge integration test exercises split chunks and late joins. No deployment.
