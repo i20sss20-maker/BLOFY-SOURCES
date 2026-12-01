@@ -99,3 +99,18 @@ test('relay health provides bounded transport latency only to authenticated inte
   assert.equal(JSON.stringify(body).includes(token),false);
  },{relaySharedToken:token,sharedLiveEnabled:true});
 });
+
+test('compact relay health is authenticated and does not expose detailed diagnostics',async()=>{
+ const token='synthetic-test-relay-token-0123456789abcdef';
+ for(const maintenance of [false,true]){
+  await withApp(async url=>{
+   const path=url+'/internal/relay-health?detail=summary';
+   assert.equal((await fetch(path)).status,401);
+   const response=await fetch(path,{headers:{authorization:'Bearer '+token}});
+   assert.equal(response.status,200);
+   assert.equal(response.headers.get('cache-control'),'no-store');
+   assert.deepEqual(await response.json(),{ok:true,service:'BLOFY-STREAM',
+    role:'media_plane',relayReady:!maintenance,customerTrafficEnabled:false,detail:'summary'});
+  },{relaySharedToken:token,sharedLiveEnabled:true,maintenance,retired:false});
+ }
+});
