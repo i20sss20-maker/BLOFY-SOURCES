@@ -107,6 +107,16 @@ jobs:
           timeout 30s node isolated-stream/qa/v63-srt-origin.mjs "$RUNNER_TEMP/srt-pipe"
           timeout 30s node isolated-stream/qa/v63-srt-edge.mjs "$RUNNER_TEMP/srt-pipe"
 
+  v67-multichannel-edge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: timeout 35s node isolated-stream/qa/v67-multichannel-edge.mjs
+
   continuity-v5-review-package:
     if: github.event_name == 'pull_request' && (github.head_ref == 'qa/stream-continuity-v5-20261130' || github.head_ref == 'qa/engine-v5-1-continuity-20261201' || github.head_ref == 'qa/engine-v5-2-pacing-isolation-20261201')
     needs: [test, synthetic-decoder-lab, isolated-stream-test, continuity-v5-real-fixtures]
