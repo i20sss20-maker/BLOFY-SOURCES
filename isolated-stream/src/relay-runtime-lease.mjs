@@ -9,6 +9,8 @@ export function createRelayRuntimeLease({enabled=false,configured=false,readPerm
  if(!Number.isSafeInteger(ttlMs)||ttlMs<1000||ttlMs>15000||
     !Number.isSafeInteger(pollMs)||pollMs<100||pollMs>=ttlMs)throw Error('runtime_lease_invalid');
  let deadline=0,everGranted=false,revoked=false,stopped=false,busy=false,interval=null,expiry=null;
+ // Process-local health evidence, not an authorization or takeover signal.
+ let lastGrantedAt=null,lastAttemptAt=null,successfulRenewals=0,unsuccessfulRenewals=0;
  function clear(){if(interval!==null)clearInterval(interval);if(expiry!==null)clearTimeout(expiry);interval=expiry=null}
  function revoke(){
   if(revoked||stopped)return;
@@ -31,20 +33,28 @@ export function createRelayRuntimeLease({enabled=false,configured=false,readPerm
   if(everGranted&&!allows())return false;
   if(busy)return allows();
   busy=true;
-  const started=clock();
+  const started=clock();lastAttemptAt=started;
   try{
    const granted=await readPermit();
    if(stopped||revoked)return false;
    if(everGranted&&!allows())return false;
    // Count validity from REQUEST START, never from a delayed reply.
    if(granted===true&&clock()<started+ttlMs){
-    everGranted=true;deadline=started+ttlMs;scheduleExpiry();return true;
+    everGranted=true;deadline=started+ttlMs;lastGrantedAt=started;
+    successfulRenewals++;scheduleExpiry();return true;
    }
-   return allows();
-  }catch{return allows()}
+   unsuccessfulRenewals++;return allows();
+  }catch{unsuccessfulRenewals++;return allows()}
   finally{busy=false}
  }
  if(autoStart){interval=setInterval(()=>void refresh(),pollMs);interval.unref?.();queueMicrotask(()=>void refresh())}
  return {allows,refresh,stop(){stopped=true;deadline=0;clear()},
-  status:()=>({enabled:true,configured:true,permitted:allows(),revoked})};
+  status:()=>{
+   const permitted=allows(),now=clock();
+   return {enabled:true,configured:true,permitted,revoked,stopped,renewalInFlight:busy,
+    remainingMs:permitted?Math.max(0,Math.floor(deadline-now)):0,
+    lastGrantAgeMs:lastGrantedAt===null?null:Math.max(0,Math.floor(now-lastGrantedAt)),
+    lastAttemptAgeMs:lastAttemptAt===null?null:Math.max(0,Math.floor(now-lastAttemptAt)),
+    successfulRenewals,unsuccessfulRenewals,providerReleaseVerified:false};
+  }};
 }
