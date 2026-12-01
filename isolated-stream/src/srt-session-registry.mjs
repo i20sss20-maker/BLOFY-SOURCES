@@ -6,18 +6,27 @@ const ID=/^[a-f0-9]{48}$/;
 const CONTENT=/^[A-Za-z0-9_-]{1,128}$/;
 const ENGINE=/^(hostbrr|linode)$/;
 export function createSrtSessionRegistry({localOrigin,grants,readOwner,clock=Date.now,
- maxSessions=32,reservationMs=5000,maxOwnerAgeMs=3000}={}){
+ maxSessions=32,reservationMs=5000,maxOwnerAgeMs=3000,ownerTimeoutMs=750}={}){
  if(!ENGINE.test(localOrigin||'')||typeof grants?.verify!=='function'||
   typeof readOwner!=='function'||typeof clock!=='function'||
   !Number.isSafeInteger(maxSessions)||maxSessions<1||maxSessions>64||
   !Number.isSafeInteger(reservationMs)||reservationMs<100||reservationMs>10000||
+  !Number.isSafeInteger(ownerTimeoutMs)||ownerTimeoutMs<50||ownerTimeoutMs>1500||
   !Number.isSafeInteger(maxOwnerAgeMs)||maxOwnerAgeMs<100||maxOwnerAgeMs>5000)
   throw Error('srt_session_config_invalid');
  const rows=new Map();let closed=false;
  const fresh=(o,now)=>Number.isSafeInteger(now)&&o?.mode==='active'&&o.engineId===localOrigin&&
   Number.isSafeInteger(o.epoch)&&o.epoch>0&&Number.isSafeInteger(o.observedAt)&&
   o.observedAt<=now&&now-o.observedAt<=maxOwnerAgeMs;
- const read=async()=>{try{return await readOwner()}catch{return null}};
+ let pendingRead=null;
+ const read=()=>{
+  if(pendingRead)return pendingRead;
+  const controller=new AbortController();let timer;
+  const work=Promise.resolve().then(()=>readOwner({signal:controller.signal})).catch(()=>null);
+  const timeout=new Promise(resolve=>{timer=setTimeout(()=>{controller.abort();resolve(null)},ownerTimeoutMs)});
+  pendingRead=Promise.race([work,timeout]).finally(()=>{clearTimeout(timer);pendingRead=null});
+  return pendingRead;
+ };
  function prune(now){
   for(const [id,r] of rows)if(r.state==='reserved'&&now>=r.expiresAt)rows.delete(id);
  }

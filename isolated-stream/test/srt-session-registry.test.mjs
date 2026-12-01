@@ -45,3 +45,10 @@ test('V6.3 expired unstarted sessions are released; stale ownership cannot start
  flip();assert.equal(await r.start({sessionId:b.sessionId,authenticatedEdge:'linode'}),null);
  assert.equal(r.stats().occupied,0);
 });
+
+test('V6.3 hung authority check times out and does not admit a session',async()=>{
+ const r=createSrtSessionRegistry({localOrigin:'hostbrr',grants:{verify(){throw Error('must not verify')}},
+  readOwner:()=>new Promise(()=>{}),ownerTimeoutMs:50});
+ assert.equal(await r.reserve({authenticatedEdge:'linode',content:'channel_42',grant:'x',latencyMs:400}),null);
+ assert.equal(r.stats().occupied,0);r.close();
+});

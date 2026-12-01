@@ -34,3 +34,15 @@ TLS endpoint or native SRT sender/receiver. Actual runtime must authenticate
 peer first, periodically revalidate ownership, bound owner read/worker
 deadlines, keep keys out of argv/logs, and retain original source holds.
 No socket, port, service or production flag changed.
+
+## Increment 4: native worker lifecycle supervisor contract
+Previous session registry CI passed. A supervisor now polls authoritative
+ownership, aborts revoked workers, and frees slots only when a trusted
+native worker adapter confirms closure. Ambiguous start/close failures
+quarantine the slot. Owner lookups are coalesced and time bounded (750 ms
+default), fail closed. Tests cover revocation, pending closure, uncertain
+factory/worker failure and a stalled authority. A factory must be synchronous,
+return a stop/completed contract, and independently bound native startup and
+shutdown. This is tested with simulated workers, not actual native media
+transport. No TLS negotiation route, SRT media worker, or live configuration
+has been mounted. Original source quota/hold enforcement remains separate.
