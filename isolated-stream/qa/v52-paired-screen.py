@@ -44,6 +44,9 @@ def main():
     instance=open("/proc/sys/kernel/random/boot_id").read().strip()+":"+str(pid)+":"+open("/proc/"+str(pid)+"/stat").read().rsplit(")",1)[1].split()[19]
     print(json.dumps({"ok":data.get("ok") is True,"capturedUnixMs":int(time.time()*1000),"instance":instance,
       "metrics":ints(f,("activeFeeds","viewers","upstreamReconnects","sourceOutages","slowViewerDisconnects","sourceReleaseStalls","maxViewerQueueBytes","maxTotalViewers","pendingSourceHandoffs")),
+      "admission":{**ints(data,("activeTickets","activeDirectMediaClients","activeDirectRequests","pendingIngressHolds","unconfirmedIngressReleases")),
+        "draining":data.get("draining") if type(data.get("draining")) is bool else None,
+        "runtimeLease":{k:v for k,v in (data.get("runtimeLease") or {}).items() if k in ("enabled","configured","permitted","revoked","stopped","renewalInFlight") and type(v) is bool}},
       "failureReasons":ints(f.get("failureReasons") or {},("fanout_upstream_ended","fanout_read_idle_timeout","other_transport")),
       "channels":channels,"incidents":incidents}))
 try: main()
@@ -88,6 +91,23 @@ def compare(before,after):
         result[name]={"state":"same_process","metricsDelta":{k:delta(a["metrics"],b["metrics"],k) for k in ("upstreamReconnects","sourceOutages","slowViewerDisconnects","sourceReleaseStalls")},
             "matchingChannels":rows}
     return result
+def preflight(data):
+    """Local evidence only. Never a provider release or authorization proof."""
+    out={}
+    for name in HOSTS:
+        row=data.get(name) or {}
+        metrics=row.get("metrics") or {}
+        admission=row.get("admission") or {}
+        lease=admission.get("runtimeLease") or {}
+        local={k:metrics.get(k) for k in ("activeFeeds","viewers","pendingSourceHandoffs")}
+        local.update({k:admission.get(k) for k in ("activeTickets","activeDirectMediaClients","activeDirectRequests","pendingIngressHolds","unconfirmedIngressReleases")})
+        complete=row.get("ok") is True and all(type(v) is int and v>=0 for v in local.values())
+        out[name]={"healthAvailable":row.get("ok") is True,"countersComplete":complete,
+          "localIdle":complete and all(v==0 for v in local.values()),"counters":local,
+          "draining":admission.get("draining"),"runtimeLease":lease,
+          "providerReleaseVerified":False,"allPathsDrained":False,"promotionAuthorized":False}
+    return out
+
 def self_test():
     compile(REMOTE,"remote-health","exec")
     a={"ok":True,"instance":"test","metrics":{"upstreamReconnects":2},"channels":[{"channel":1,"viewers":1,"sourceStarts":1,"reconnects":0,"clock":{"backwardAcross":0},"maxLocalDeliveryDelayMs":0}]}
@@ -98,16 +118,28 @@ def self_test():
     assert result["HostBrr"]["matchingChannels"][0]["pcrBackwardAcrossDelta"]==1
     assert result["Linode"]["state"]=="unavailable_or_process_changed"
     assert delta({"x":4},{"x":1},"x") is None
+    idle={"ok":True,"metrics":{"activeFeeds":0,"viewers":0,"pendingSourceHandoffs":0},"admission":{"activeTickets":0,"activeDirectMediaClients":0,"activeDirectRequests":0,"pendingIngressHolds":0,"unconfirmedIngressReleases":0}}
+    busy={**idle,"admission":{**idle["admission"],"activeDirectRequests":1}}
+    p=preflight({"HostBrr":idle,"Linode":busy})
+    assert p["HostBrr"]["localIdle"] and not p["HostBrr"]["promotionAuthorized"]
+    assert not p["Linode"]["localIdle"]
+    assert not preflight({"HostBrr":{"ok":True,"metrics":idle["metrics"]}})["HostBrr"]["countersComplete"]
     print("Paired screen collector self-test passed (no SSH or media requests).")
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test",action="store_true")
+    parser.add_argument("--preflight",action="store_true",help="Read-only one-shot local admission and drain evidence; does not authorize failover")
     parser.add_argument("--key",type=pathlib.Path,default=pathlib.Path.home()/".ssh"/"blofy_engine_v2")
     parser.add_argument("--output",type=pathlib.Path,default=pathlib.Path.home()/("blofy-paired-"+datetime.datetime.now().strftime("%Y%m%d-%H%M%S")+".json"))
     args=parser.parse_args()
     if args.self_test: self_test();return
     if not args.key.is_file(): parser.error("existing SSH key file not found; specify --key")
+    if args.preflight:
+        data=snapshot(args.key)
+        report={"observedUtc":datetime.datetime.now(datetime.timezone.utc).isoformat(),"localEvidence":preflight(data),"providerReleaseVerified":False,"promotionAuthorized":False}
+        with args.output.open("x",encoding="utf-8") as f: json.dump(report,f,indent=2)
+        print(json.dumps(report,indent=2));return
     print("Start the dedicated authorized test channel on device A. Keep it running.")
     input("Press Enter to take the first snapshot: ")
     a=snapshot(args.key)
