@@ -25,9 +25,10 @@ export function v6ViewerAuthorized(req,content,{key,edge,clock=Date.now}){
 // Volatile origin-only mapping. Does not fetch media, and never returns URLs.
 // A new mapping may only be registered by the trusted authenticated gateway.
 export function createV6CatalogRegistry({gatewaySecret,mappingKey,localEngine,readOwner,
- lookup,clock=Date.now,maxEntries=4096,ttlMs=60000}={}){
+ lookup,clock=Date.now,maxEntries=4096,ttlMs=60000,bodyTimeoutMs=2000}={}){
  if(!validSecret(gatewaySecret)||!validSecret(mappingKey)||gatewaySecret===mappingKey||
   !['hostbrr','linode'].includes(localEngine)||typeof readOwner!=='function'||
+  !Number.isInteger(bodyTimeoutMs)||bodyTimeoutMs<100||bodyTimeoutMs>5000||
   !Number.isInteger(maxEntries)||maxEntries<1||maxEntries>16384||
   !Number.isInteger(ttlMs)||ttlMs<30000||ttlMs>120000)throw Error('v6_catalog_config_invalid');
  const rows=new Map();let pending=0,closed=false;
@@ -38,10 +39,12 @@ export function createV6CatalogRegistry({gatewaySecret,mappingKey,localEngine,re
   if(!equal(req.headers.authorization,'Bearer '+gatewaySecret))return reply(res,403,{ok:false});
   if(pending>=32)return reply(res,503,{ok:false});
   pending++;
+  let bodyTimer=setTimeout(()=>req.destroy(),bodyTimeoutMs);bodyTimer.unref?.();
   try{
    if(!/^application\/json(?:;|$)/i.test(req.headers['content-type']||''))return reply(res,415,{ok:false});
    let size=0;const parts=[];
    for await(const chunk of req){size+=chunk.length;if(size>4096){req.destroy();return}parts.push(chunk)}
+   clearTimeout(bodyTimer);bodyTimer=null;
    const data=JSON.parse(Buffer.concat(parts).toString('utf8'));
    if(!UUID.test(data?.licensedSourceId||'')||typeof data.gatewayId!=='string'||!ID.test(data.gatewayId)||
     typeof data.sourceUrl!=='string'||!Number.isSafeInteger(data.providerMaxConcurrentFeeds)||
@@ -53,10 +56,13 @@ export function createV6CatalogRegistry({gatewaySecret,mappingKey,localEngine,re
    if(closed||req.aborted||res.destroyed||!owner||owner.engineId!==localEngine||
     owner.mode!=='active'||owner.epoch!==data.epoch)return reply(res,503,{ok:false});
    prune();
+   // The authoritative epoch is monotonic; remove obsolete mappings before
+   // capacity admission and never reuse a private viewer capability.
+   for(const [id,row] of rows)if(row.epoch!==owner.epoch)rows.delete(id);
    // Include canonical upstream identity; changed mappings do not silently
    // splice streams. HMAC prevents exposed IDs from revealing credentials.
    const scope=data.licensedSourceId.toLowerCase();
-   const content=mac(mappingKey,['blofy-v6-content',scope,data.gatewayId,url.href]);
+   const content=mac(mappingKey,['blofy-v6-content',scope,data.gatewayId,url.href,owner.epoch]);
    if(!rows.has(content)&&rows.size>=maxEntries)return reply(res,503,{ok:false});
    const old=rows.get(content);
    const quota=old?.epoch===data.epoch?Math.min(old.providerMaxConcurrentFeeds,data.providerMaxConcurrentFeeds):data.providerMaxConcurrentFeeds;
@@ -64,7 +70,7 @@ export function createV6CatalogRegistry({gatewaySecret,mappingKey,localEngine,re
    rows.set(content,{sourceUrl:url.href,licensedSourceId:scope,providerMaxConcurrentFeeds:quota,
     approvedProviderRedirect:redirect,epoch:data.epoch,expiresAt:clock()+ttlMs});
    return reply(res,201,{ok:true,content,epoch:data.epoch});
-  }catch{return reply(res,400,{ok:false})}finally{pending--}
+  }catch{return reply(res,400,{ok:false})}finally{clearTimeout(bodyTimer);pending--}
  }
  function resolveContent(content,{epoch}={}){
   const row=rows.get(content);

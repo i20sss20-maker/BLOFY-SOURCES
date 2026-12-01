@@ -30,8 +30,16 @@ test('V6 origin catalog registers only authenticated gateway mappings and preser
   assert.equal((await post({...item,gatewayId:'43'})).status,503);
   assert.equal(r.resolveContent(body.content,{epoch:8}),null);
   epoch=8;assert.equal((await post()).status,503);
-  now+=60001;assert.equal(r.resolveContent(body.content,{epoch:7}),null);
-  assert.equal((await post({...item,epoch:8})).status,201);
+  const newer=await post({...item,epoch:8});assert.equal(newer.status,201);
+  const next=await newer.json();assert.notEqual(next.content,body.content);
+  assert.equal(r.resolveContent(body.content,{epoch:7}),null);
+  assert.equal(r.resolveContent(body.content,{epoch:8}),null);
+  const expires=now+25000;
+  const signature=createHmac('sha256',key).update(JSON.stringify(['blofy-v6-viewer','linode',body.content,expires])).digest('hex');
+  const req={headers:{'x-blofy-v6-viewer':expires+'.'+signature}};
+  assert.equal(v6ViewerAuthorized(req,next.content,{key,edge:'linode',clock:()=>now}),false);
+  assert.equal(r.stats().entries,1);
+  now+=60001;assert.equal(r.resolveContent(next.content,{epoch:8}),null);
  }finally{r.close();server.closeAllConnections();await new Promise(done=>server.close(done))}
 });
 test('V6 viewer capability is restricted to edge, content and expiry',()=>{
@@ -42,4 +50,23 @@ test('V6 viewer capability is restricted to edge, content and expiry',()=>{
  assert.equal(v6ViewerAuthorized(req,content,{key,edge:'hostbrr',clock:()=>10000}),false);
  assert.equal(v6ViewerAuthorized(req,'b'.repeat(64),{key,edge:'linode',clock:()=>10000}),false);
  assert.equal(v6ViewerAuthorized(req,content,{key,edge:'linode',clock:()=>20000}),false);
+});
+
+test('V6.4 incomplete catalog body times out and frees pending admission', {timeout:5000},async()=>{
+ const r=createV6CatalogRegistry({gatewaySecret:key,mappingKey:mapKey,localEngine:'hostbrr',
+  readOwner:async()=>null,bodyTimeoutMs:100});
+ const server=http.createServer((req,res)=>void r.register(req,res));
+ server.listen(0,'127.0.0.1');await once(server,'listening');
+ let request;
+ try{
+  await new Promise((resolve,reject)=>{
+   request=http.request({hostname:'127.0.0.1',port:server.address().port,method:'POST',
+    headers:{authorization:'Bearer '+key,'content-type':'application/json','content-length':'1000'}},
+    res=>{res.resume();reject(Error('unexpected response'))});
+   request.on('error',resolve);request.write('{');
+  });
+  const end=Date.now()+1000;
+  while(r.stats().pending&&Date.now()<end)await new Promise(resolve=>setTimeout(resolve,10));
+  assert.equal(r.stats().pending,0);assert.equal(r.stats().entries,0);
+ }finally{request?.destroy();r.close();server.closeAllConnections();await new Promise(done=>server.close(done))}
 });

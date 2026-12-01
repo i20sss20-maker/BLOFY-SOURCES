@@ -21,3 +21,13 @@ cancellation quarantines the slot, rather than granting a replacement.
 A terminal read (EOF/error) proves only local reader termination, not
 provider-wide release. Tests exercise a hung channel alongside healthy
 media and explicit failed cleanup. No source release authority bypass.
+
+## Owner epoch and catalog capability isolation
+Private V6 content IDs now include the monotonic owner epoch; an old viewer
+capability cannot admit a newly registered mapping after ownership changes.
+Public gateway/catalog IDs and subscription credentials remain unchanged.
+Old generation registry rows are removed on current-authority registration.
+Partial registration request bodies have a bounded absolute deadline.
+Tests cover re-registration at capacity after epoch change, old signature
+rejection against new mapping and incomplete body cleanup. Source admission
+still uses the existing broker guards. No production changes.
