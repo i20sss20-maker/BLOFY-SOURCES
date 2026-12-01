@@ -284,7 +284,7 @@ export function createLiveFanout({
     maxInputChunkBytes:0,maxQueuedAtSlowDisconnectBytes:0,
     initialRetries:0,reconnectRecovered:0,sourceOutages:0,
     recoveryTransportGapSamples:0,maxRecoveryTransportGapMs:0,experimentalRecoveryViewerResets:0,
-    lateJoinReplays:0,lateJoinReplayBytes:0,
+    lateJoinReplays:0,lateJoinReplayBytes:0,bootstrapQueueBudgetSkips:0,
     viewerGroupPaceWaits:0,viewerGroupPaceWaitMs:0,viewerProgressGraceWaits:0,viewerPaceWaits:0,viewerPaceWaitMs:0,maxViewerPaceWaitMs:0,viewerPaceBudgetExhausted:0,staleBootstrapChunksSkipped:0,reconnectDiscontinuityMarkedPids:0,reconnectDiscontinuityInsertedPackets:0,discardedPartialTsBytes:0,adaptiveFlapBackoffs:0,bootstrapAlignmentSkipped:0,bootstrapAlignmentTrimmedBytes:0,keyframeBootstrapSelections:0,keyframeBootstrapFallbacks:0,keyframeBootstrapTrimmedBytes:0,experimentalRemuxWorkersStarted:0,experimentalRemuxFailures:0,experimentalRemuxOutputBytes:0,experimentalRemuxInputResumes:0,experimentalRemuxOutputStalls:0};
   // Fixed allowlist of diagnostic categories. Never report upstream URL,
   // username/password, IP, ticket or exception message in public metrics.
@@ -399,6 +399,16 @@ export function createLiveFanout({
         else counters.keyframeBootstrapFallbacks++;
         chunks=[candidate.bytes];
       }else chunks=[aligned];
+    }
+    // Bootstrap is optional, not a reason to evict a just-admitted viewer.
+    // In smart mode preflight the entire contiguous suffix before writing
+    // any of it. Reserve one live slice for the following provider output.
+    // Never truncate a suffix mid-stream to fit a queue or change old viewers.
+    if(smartBootstrap===true&&chunks.length){
+      const bytes=chunks.reduce((n,chunk)=>n+chunk.length,0);
+      if(viewer.writableLength+bytes+128*1024>maxViewerQueueBytes){
+        counters.bootstrapQueueBudgetSkips++;return;
+      }
     }
     for(const chunk of chunks){
       if(viewer.writableLength+chunk.length>maxViewerQueueBytes){
