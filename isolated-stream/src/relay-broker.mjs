@@ -168,6 +168,7 @@ export function createRelayBroker({
     // Explicit opt-in; production behavior is unchanged by default.
     extendedRecovery:runtimeLeaseEnv.BLOFY_RELAY_EXTENDED_RECOVERY==='1',
     progressAwarePacing:runtimeLeaseEnv.BLOFY_RELAY_PROGRESS_PACING==='1',
+    groupProgressPacing:runtimeLeaseEnv.BLOFY_RELAY_GROUP_PROGRESS_PACING==='1',
     maxReconnectAttempts:runtimeLeaseEnv.BLOFY_RELAY_EXTENDED_RECOVERY==='1'?5:3,
     initialTransientRetries:sharedLiveEnabled===true?1:0,
     reconnectDiscontinuity:runtimeLeaseEnv.BLOFY_RELAY_TS_DISCONTINUITY==='1',
