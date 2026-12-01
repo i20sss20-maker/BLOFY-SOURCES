@@ -1901,3 +1901,44 @@ test('opt-in drain grace saves a progressing sole viewer but does not extend a s
     }finally{broker.close()}
   }
 });
+
+
+test('V5.2 one progress grace survives multiple slices of the same burst',{timeout:6500},async()=>{
+  let writer;
+  const upstream=new ReadableStream({start(c){writer=c}});
+  const broker=createLiveFanout({
+    lookup:async()=>[{address:'8.8.8.8',family:4}],
+    acquireIngressHold:async()=>({ok:true,close:async()=>true}),
+    maxViewerQueueBytes:512*1024,progressAwarePacing:true,
+    fetchImpl:async()=>new Response(upstream)
+  });
+  class Viewer extends EventEmitter{
+    headersSent=false;destroyed=false;writableEnded=false;writes=0;firstAt=null;
+    writeHead(){this.headersSent=true}
+    get writableLength(){
+      this.firstAt??=performance.now();
+      const elapsed=performance.now()-this.firstAt;
+      if(this.writes===0)return elapsed>=2200?380*1024:elapsed>=1700?480*1024:512*1024;
+      return elapsed>=2450?0:512*1024;
+    }
+    write(){this.writes++;return true}
+    destroy(){this.destroyed=true;this.emit('close')}
+    end(){this.writableEnded=true;this.emit('close')}
+  }
+  const viewer=new Viewer();
+  try{
+    await broker.handle({method:'GET'},viewer,SOURCE);
+    // 188000 bytes: two output slices, both need pacing. The first
+    // enters grace; the second must use the remaining original grace.
+    writer.enqueue(Buffer.concat(Array.from({length:1000},()=>packet)));
+    const until=performance.now()+3500;
+    while(viewer.writes<2&&!viewer.destroyed&&performance.now()<until)
+      await new Promise(r=>setTimeout(r,20));
+    assert.equal(viewer.writes,2);
+    assert.equal(viewer.destroyed,false);
+    const stats=broker.stats();
+    assert.equal(stats.viewerProgressGraceWaits,1);
+    assert.equal(stats.slowViewerDisconnects,0);
+    assert.ok(stats.viewerPaceWaitMs<2900);
+  }finally{broker.close()}
+});
