@@ -81,3 +81,14 @@ one native SRT session and one synthetic provider fetch. No direct provider
 fallback. Production transport remains HTTPS; negotiation is in-process in
 QA, not a mounted TLS endpoint, and sockets remain loopback-only. Cross-host
 transport and release-safe fallback are outstanding.
+
+## Increment 8: authenticated negotiation handler candidate
+Native edge QA passed: two viewers received 105280 exact bytes each through
+one SRT session and one synthetic upstream fetch; epoch revocation and worker
+closure confirmed. Added an unmounted private HTTP handler for authenticated
+peer reservation, bound-port response and stop. The production listener must
+provide TLS and restricted routing. Per-session grant is retained only for the
+trusted worker factory. No-store responses; no user-selected remote address.
+Stop acknowledgement is explicitly not closure proof, and ambiguous errors
+cannot justify HTTPS fallback. Still required: real TLS client, endpoint
+wiring, restricted cross-host UDP, full source-release proof and tests.

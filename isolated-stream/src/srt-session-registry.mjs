@@ -49,7 +49,7 @@ export function createSrtSessionRegistry({localOrigin,grants,readOwner,clock=Dat
   const sessionId=randomBytes(24).toString('hex'),passphrase=randomBytes(32).toString('base64url');
   const expiresAt=Math.min(authorization.expiresAt,now+reservationMs);
   rows.set(sessionId,{state:'reserved',edge:authenticatedEdge,content,epoch:owner.epoch,
-   expiresAt,passphrase,latencyMs,controller:new AbortController()});
+   expiresAt,passphrase,grant,latencyMs,controller:new AbortController()});
   return Object.freeze({sessionId,passphrase,expiresAt,epoch:owner.epoch,latencyMs});
  }
  // Trusted native-worker supervisor calls this BEFORE opening its socket.
@@ -62,9 +62,9 @@ export function createSrtSessionRegistry({localOrigin,grants,readOwner,clock=Dat
   if(closed||rows.get(sessionId)!==r||r.state!=='reserved')return null;
   if(!fresh(owner,now)||owner.epoch!==r.epoch||now>=r.expiresAt){rows.delete(sessionId);return null}
   r.state='active';
-  const passphrase=r.passphrase;r.passphrase=null;
+  const passphrase=r.passphrase,grant=r.grant;r.passphrase=null;r.grant=null;
   return Object.freeze({sessionId,content:r.content,edge:r.edge,epoch:r.epoch,
-   passphrase,latencyMs:r.latencyMs,signal:r.controller.signal});
+   passphrase,grant,latencyMs:r.latencyMs,signal:r.controller.signal});
  }
  // Must be called by a supervised periodic owner check in an actual runtime.
  async function revalidate(){
@@ -99,5 +99,6 @@ export function createSrtSessionRegistry({localOrigin,grants,readOwner,clock=Dat
   for(const r of rows.values())counts[r.state]++;
   return {...counts,occupied:rows.size,closed};
  }
- return Object.freeze({reserve,start,revalidate,requestStop,confirmWorkerClosed,close,stats});
+ function ownsSession(id,edge){const r=rows.get(id);return !!r&&r.edge===edge}
+ return Object.freeze({reserve,start,revalidate,requestStop,confirmWorkerClosed,close,stats,ownsSession});
 }
