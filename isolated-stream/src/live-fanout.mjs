@@ -253,6 +253,21 @@ export function createLiveFanout({
   // connection can take a moment to close. Never open the replacement
   // one-slot channel until the previous provider stream is released.
   const pendingSourceReleases=new Map();
+  // One change notification per source set, shared by all waiting viewers.
+  // No Promise.race listeners retained on permanently stalled releases.
+  const sourceReleaseChanges=new WeakMap();
+  function nextSourceRelease(scope){
+    const pending=pendingSourceReleases.get(scope);
+    if(!pending?.size)return Promise.resolve();
+    let change=sourceReleaseChanges.get(pending);
+    if(!change){
+      let resolve;
+      const promise=new Promise(done=>{resolve=done});
+      change={promise,resolve};
+      sourceReleaseChanges.set(pending,change);
+    }
+    return change.promise;
+  }
   // Short-lived, credential-free diagnostics for the authenticated operator:
   // an ordinal per source feed (not source URL, account, token or IP).
   let feedSequence=0;
@@ -381,13 +396,28 @@ export function createLiveFanout({
     if(!row.licensedSourceId||!row.pumpStarted||row.releaseGuarded)return;
     row.releaseGuarded=true;
     const scope=row.licensedSourceId;
-    const prior=pendingSourceReleases.get(scope)||Promise.resolve();
-    const gate=Promise.all([prior,row.upstreamReleasedPromise]).then(()=>{});
-    pendingSourceReleases.set(scope,gate);
-    void gate.finally(()=>{
-      if(pendingSourceReleases.get(scope)===gate)
+    // V6: one reservation per retiring feed, rather than one all-or-nothing
+    // source gate. A stalled cancellation consumes only its own licensed slot.
+    let pending=pendingSourceReleases.get(scope);
+    if(!pending){pending=new Set();pendingSourceReleases.set(scope,pending);}
+    pending.add(row);
+    void row.upstreamReleasedPromise.then(()=>{
+      pending.delete(row);
+      const change=sourceReleaseChanges.get(pending);
+      if(change){sourceReleaseChanges.delete(pending);change.resolve();}
+      if(!pending.size&&pendingSourceReleases.get(scope)===pending)
         pendingSourceReleases.delete(scope);
     });
+  }
+  function sourceAdmission(scope,quota,key){
+    const active=[...feeds.values()].filter(row=>row.licensedSourceId===scope);
+    const pending=[...(pendingSourceReleases.get(scope)||[])];
+    // Preserve the stricter trusted grant, including during retirement.
+    const effectiveQuota=Math.min(quota,...active.map(row=>row.providerMaxConcurrentFeeds),
+      ...pending.map(row=>row.providerMaxConcurrentFeeds));
+    return {active,pending,effectiveQuota,
+      occupied:active.length+pending.length,
+      sameKeyPending:pending.find(row=>row.key===key)};
   }
   function closeFeed(key,reason='closed',expectedRow=null){
     const row=feeds.get(key);
@@ -1165,49 +1195,49 @@ export function createLiveFanout({
       }
     }
     if(!row&&sourceScope){
-      // Reclaim unused old channel immediately while preserving active
-      // viewers. Wait for its actual upstream reader to finish releasing
-      // before opening a different channel under a one-slot source.
-      for(const [oldKey,old] of [...feeds]){
-        if(oldKey===key||old.licensedSourceId!==sourceScope||
-           old.viewers.size!==0||!old.idleTimer)continue;
-        closeFeed(oldKey,'idle',old);
-        counters.sourceHandoffs++;
+      let state=sourceAdmission(sourceScope,sourceQuota,key);
+      // Keep warm idle feeds when there is actual spare capacity. At the
+      // limit, reclaim at most one unused feed, never a customer's stream.
+      if(!state.sameKeyPending&&state.occupied>=state.effectiveQuota&&
+         state.active.length>=state.effectiveQuota){
+        const idle=state.active.filter(old=>old.viewers.size===0&&old.idleTimer)
+          .sort((a,b)=>a.admittedAt-b.admittedAt)[0];
+        if(idle){
+          closeFeed(idle.key,'idle',idle);counters.sourceHandoffs++;
+          state=sourceAdmission(sourceScope,sourceQuota,key);
+        }
       }
-      const pending=pendingSourceReleases.get(sourceScope);
-      if(pending){
+      // A retry for the same channel must not create a second provider
+      // session while the previous one is still being cancelled.
+      const needsRelease=()=>state.sameKeyPending||
+        (state.occupied>=state.effectiveQuota&&state.active.length<state.effectiveQuota);
+      // An unrelated release can free capacity even if the oldest slot is
+      // permanently stuck. Use a monotonic total deadline, not 1.5s per slot.
+      const waitDeadline=performance.now()+1500;
+      while(!row&&needsRelease()){
+        const remaining=Math.ceil(waitDeadline-performance.now());
+        if(remaining<=0)break;
+        const signal=state.sameKeyPending
+          ?state.sameKeyPending.upstreamReleasedPromise:nextSourceRelease(sourceScope);
         counters.sourceHandoffWaits++;
-        const completed=await waitForPendingRelease(pending,res,viewerGone);
+        const changed=await waitForPendingRelease(signal,res,viewerGone,remaining);
         if(viewerGone()){counters.abandonedViewerRequests++;return;}
         if(rejectDuringDrain(res))return;
-        // A concurrent eviction can add another release while we wait.
-        if(!completed||(pendingSourceReleases.has(sourceScope)&&pendingSourceReleases.get(sourceScope)!==pending)){
-          res.writeHead(503,{'retry-after':'1','cache-control':'no-store',
-            'content-type':'application/json'});
-          res.end('{"ok":false,"code":"fanout_source_handoff_pending"}');
-          return;
-        }
-        // Other clients may have created this channel while we waited.
         row=feeds.get(key);
+        state=sourceAdmission(sourceScope,sourceQuota,key);
+        if(!changed)break;
       }
-    }
-    if(!row&&sourceScope){
-      // A single-upstream Xtream subscription can share the SAME channel
-      // across licensed viewers, but cannot promise a different live channel
-      // concurrently. Protect the already playing channel: never evict it or
-      // open a second connection using this known one-connection account.
-      // The scope is trusted backend metadata; it is not read from clients.
-      const existing=[...feeds.values()].filter(other=>
-        other.licensedSourceId===sourceScope&&other.key!==key);
-      // A cap that changes during a running session must never silently
-      // expand older allocations. The stricter known cap wins until drained.
-      const effectiveQuota=Math.min(sourceQuota,
-        ...existing.map(other=>other.providerMaxConcurrentFeeds||sourceQuota));
-      if(existing.length>=effectiveQuota){
+      if(!row&&(state.sameKeyPending||
+        (state.occupied>=state.effectiveQuota&&state.active.length<state.effectiveQuota))){
+        res.writeHead(503,{'retry-after':'1','cache-control':'no-store',
+          'content-type':'application/json'});
+        res.end('{"ok":false,"code":"fanout_source_handoff_pending"}');
+        return;
+      }
+      if(!row&&state.occupied>=state.effectiveQuota){
         counters.sourceLimitRejections++;
         res.writeHead(503,{'retry-after':'2','cache-control':'no-store',
-          'content-type':'application/json',
-          'referrer-policy':'no-referrer'});
+          'content-type':'application/json','referrer-policy':'no-referrer'});
         res.end('{"ok":false,"code":"fanout_source_channel_limit"}');
         return;
       }
@@ -1259,6 +1289,10 @@ export function createLiveFanout({
         trackBudgetComplete:false,recentChunks:[],recentBytes:0,clockProbe:createTsClockProbe(),outputClockProbe:outputClockEvidence===true?createTsClockProbe():null,replayProbe:replayEvidence===true?createTsReplayProbe():null};
       feeds.set(key,row);
     }
+    // A newly accepted, stricter trusted grant must constrain subsequent
+    // admissions even when the viewer joins an already shared channel.
+    // Never disconnect existing viewers solely due to a quota change.
+    if(sourceScope)row.providerMaxConcurrentFeeds=Math.min(row.providerMaxConcurrentFeeds,sourceQuota);
     if(row.idleTimer){clearTimeout(row.idleTimer);row.idleTimer=null;}
     row.viewers.add(res);
     if(experimentalResetAfterRecoveryGapMs!==null)viewerRecoveryGaps.set(res,{joinedAt:clock(),gapMs:0});
@@ -1341,6 +1375,10 @@ export function createLiveFanout({
     recentIncidents:recentIncidents.map(item=>({...item})),
     maxFeeds,maxViewersPerFeed,maxTotalViewers,maxViewerQueueBytes,
     pendingSourceHandoffs:pendingSourceReleases.size,
+    sourceCoreVersion:'6.0',
+    pendingSourceReleaseSlots:[...pendingSourceReleases.values()].reduce((n,rows)=>n+rows.size,0),
+    reservedLicensedFeedSlots:[...feeds.values()].filter(row=>row.licensedSourceId).length+
+      [...pendingSourceReleases.values()].reduce((n,rows)=>n+rows.size,0),
     lateJoinReplayLimitBytes:lateJoinReplayBytes,
     lateJoinReplayAgeMs,
     bufferedBootstrapBytes:[...feeds.values()].reduce((n,row)=>n+(row.recentBytes||0),0)}},
