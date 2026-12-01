@@ -2033,3 +2033,51 @@ test('V5.2 fault ring survives ordinary connection churn and remains bounded',{t
     acquireIngressHold:async()=>({ok:true,close:async()=>true}),
     fetchImpl:async()=>++calls<=70?new Response('denied',{status:403}):new Response(packet)});
 });
+
+test('V5.2 group pacing is bounded and never delays a healthy peer',{timeout:6000},async()=>{
+  for(const scenario of ['both-drain','healthy-peer','both-stuck','disabled']){
+    let writer;
+    const broker=createLiveFanout({
+      minViewersToStart:2,maxViewerQueueBytes:512*1024,groupProgressPacing:scenario!=='disabled',
+      lookup:async()=>[{address:'8.8.8.8',family:4}],
+      acquireIngressHold:async()=>({ok:true,close:async()=>true}),
+      fetchImpl:async()=>new Response(new ReadableStream({start(c){writer=c}}))
+    });
+    class Viewer extends EventEmitter{
+      headersSent=false;destroyed=false;writableEnded=false;writes=0;
+      constructor(blocked){super();this.blocked=blocked;}
+      writeHead(){this.headersSent=true;}
+      get writableLength(){return this.blocked?512*1024:0;}
+      write(){this.writes++;return !this.blocked;}
+      destroy(){this.destroyed=true;this.emit('close');}
+      end(){this.writableEnded=true;this.emit('close');}
+    }
+    const a=new Viewer(true),b=new Viewer(scenario!=='healthy-peer');
+    let timer;
+    try{
+      await broker.handle({method:'GET'},a,SOURCE);
+      await broker.handle({method:'GET'},b,SOURCE);
+      for(let i=0;i<200&&!writer;i++)await new Promise(r=>setTimeout(r,5));
+      assert.ok(writer);
+      if(scenario==='both-drain')timer=setTimeout(()=>{a.blocked=false;b.blocked=false;},60);
+      writer.enqueue(packet);
+      for(let i=0;i<200&&!(a.writes||a.destroyed);i++)await new Promise(r=>setTimeout(r,5));
+      const stats=broker.stats();
+      if(scenario==='both-drain'){
+        assert.equal(a.writes,1);assert.equal(b.writes,1);
+        assert.equal(stats.slowViewerDisconnects,0);
+        assert.equal(stats.viewerGroupPaceWaits,1);
+      }else if(scenario==='healthy-peer'){
+        assert.equal(a.destroyed,true);assert.equal(b.writes,1);
+        assert.equal(stats.viewerGroupPaceWaits,0);
+        assert.equal(stats.slowViewerDisconnects,1);
+      }else{
+        assert.equal(a.destroyed,true);assert.equal(b.destroyed,true);
+        assert.equal(stats.slowViewerDisconnects,2);
+        assert.equal(stats.viewerGroupPaceWaits,scenario==='disabled'?0:1);
+      }
+      assert.ok(stats.viewerGroupPaceWaitMs<450);
+      assert.equal(stats.maxViewerQueueBytes,512*1024);
+    }finally{clearTimeout(timer);broker.close();}
+  }
+});
