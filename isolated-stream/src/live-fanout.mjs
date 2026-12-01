@@ -1127,7 +1127,7 @@ export function createLiveFanout({
     // Scaling replicas without a single shared origin / distributed lease
     // must never be advertised as more upstream capacity.
     quotaScope:'one_media_process',crossReplicaQuotaGuaranteed:false,
-    accountCollisionEvidence:liveAccountCollisionEvidence(feeds.values()),
+    sourceCollisionEvidence:liveAccountCollisionEvidence(feeds.values()),
     cooldownFeeds:[...cooldowns.values()].filter(v=>v.retryAt>clock()).length,
     ...counters,failureReasons:{...failureReasons},
     mediaLatency:{scope:'shared_ts_transport_only',decodedVideoVerified:false,
