@@ -607,3 +607,37 @@ for(const stage of ['dns','provider-response','first-media']){
   }finally{release();void broker.drain();server.closeAllConnections();await new Promise(r=>server.close(r));}
  });
 }
+
+test('direct HEAD remains counted during admission, fetch and hold cleanup',{timeout:5000},async()=>{
+ const {createServer}=await import('node:http');
+ function gate(){let release,entered;const waiting=new Promise(r=>entered=r);const done=new Promise(r=>release=r);return {waiting,release,hold:async()=>{entered();await done;}};}
+ const admission=gate(),provider=gate(),cleanup=gate();
+ const broker=createRelayBroker({sharedToken:shared,runtimeLeaseEnv:{},
+  allowIngress:async()=>true,acquireIngressHold:async()=>{await admission.hold();return {ok:true,close:async()=>{await cleanup.hold();return true;}};},
+  lookup:async()=>[{address:'93.184.216.34',family:4}],
+  fetchImpl:async()=>{await provider.hold();return new Response(null,{headers:{'content-type':'video/mp2t'}});}
+ });
+ const server=createServer((req,res)=>{
+  if(req.url?.startsWith('/internal/relay-grants'))void broker.issue(req,res);
+  else void broker.relay(req,res);
+ });
+ server.listen(0,'127.0.0.1');await once(server,'listening');
+ const origin='http://127.0.0.1:'+server.address().port;
+ try{
+  const grant=await issue(origin);assert.equal(grant.status,201);
+  const token=await grant.json();
+  const request=fetch(origin+token.path,{method:'HEAD',signal:AbortSignal.timeout(4000)});
+  for(const phase of [admission,provider,cleanup]){
+   await phase.waiting;
+   const s=broker.stats();
+   assert.equal(s.activeDirectRequests,1);
+   assert.equal(s.activeDirectMediaClients,0);
+   phase.release();
+  }
+  assert.equal((await request).status,200);
+  await broker.drain();
+  for(let i=0;i<100&&broker.stats().activeDirectRequests;i++)await new Promise(r=>setTimeout(r,5));
+  assert.equal(broker.stats().activeDirectRequests,0);
+  assert.equal(broker.stats().draining,true);
+ }finally{admission.release();provider.release();cleanup.release();void broker.drain();server.closeAllConnections();await new Promise(r=>server.close(r));}
+});
