@@ -1861,3 +1861,43 @@ test('account collision evidence does not mistake authorized multi-channel deliv
  assert.equal(e.sharedAccountsAcrossScopes,0);
  assert.equal(liveAccountCollisionEvidence([{sourceUrl:'https://example.com/live/%FF/p/1.ts'}]).unknownFeeds,1);
 });
+
+test('opt-in drain grace saves a progressing sole viewer but does not extend a stalled viewer',{timeout:10000},async()=>{
+  for(const progressing of [true,false]){
+    let writer;
+    const upstream=new ReadableStream({start(c){writer=c}});
+    const broker=createLiveFanout({
+      lookup:async()=>[{address:'8.8.8.8',family:4}],
+      acquireIngressHold:async()=>({ok:true,close:async()=>true}),
+      maxViewerQueueBytes:512*1024,progressAwarePacing:true,
+      fetchImpl:async()=>new Response(upstream)
+    });
+    class Viewer extends EventEmitter{
+      headersSent=false;destroyed=false;writableEnded=false;writes=0;firstAt=null;
+      writeHead(){this.headersSent=true}
+      get writableLength(){
+        this.firstAt??=performance.now();
+        const elapsed=performance.now()-this.firstAt;
+        return progressing?(elapsed>=2200?0:elapsed>=1700?480*1024:512*1024):512*1024;
+      }
+      write(){this.writes++;return true}
+      destroy(){this.destroyed=true;this.emit('close')}
+      end(){this.writableEnded=true;this.emit('close')}
+    }
+    const viewer=new Viewer();
+    try{
+      await broker.handle({method:'GET'},viewer,SOURCE);
+      writer.enqueue(Buffer.concat(Array.from({length:600},()=>packet)));
+      const until=performance.now()+3500;
+      while(!viewer.writes&&!viewer.destroyed&&performance.now()<until)
+        await new Promise(r=>setTimeout(r,20));
+      const stats=broker.stats();
+      assert.equal(stats.progressAwarePacingEnabled,true);
+      assert.equal(stats.viewerProgressGraceWaits,progressing?1:0);
+      assert.equal(viewer.writes,progressing?1:0);
+      assert.equal(viewer.destroyed,!progressing);
+      assert.equal(stats.slowViewerDisconnects,progressing?0:1);
+      assert.ok(stats.viewerPaceWaitMs<2900);
+    }finally{broker.close()}
+  }
+});
