@@ -66,9 +66,11 @@ jobs:
           if ! command -v ffmpeg >/dev/null; then sudo apt-get update && sudo apt-get install -y ffmpeg; fi
           ffmpeg -hide_banner -encoders 2>/dev/null | grep libx264
       - run: node isolated-stream/qa/continuity-v5-real-fixtures.mjs
+      - name: V5.2 paced decoder live-edge comparison
+        run: node isolated-stream/qa/v52-wall-clock-decoder.mjs
 
   continuity-v5-review-package:
-    if: github.event_name == 'pull_request' && (github.head_ref == 'qa/stream-continuity-v5-20261130' || github.head_ref == 'qa/engine-v5-1-continuity-20261201')
+    if: github.event_name == 'pull_request' && (github.head_ref == 'qa/stream-continuity-v5-20261130' || github.head_ref == 'qa/engine-v5-1-continuity-20261201' || github.head_ref == 'qa/engine-v5-2-pacing-isolation-20261201')
     needs: [test, synthetic-decoder-lab, isolated-stream-test, continuity-v5-real-fixtures]
     runs-on: ubuntu-latest
     timeout-minutes: 5
