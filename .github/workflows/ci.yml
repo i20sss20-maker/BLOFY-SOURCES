@@ -116,6 +116,7 @@ jobs:
         with:
           node-version: '22'
       - run: timeout 35s node isolated-stream/qa/v67-multichannel-edge.mjs
+      - run: timeout 65s node isolated-stream/qa/v67-sustained-edge.mjs
 
   continuity-v5-review-package:
     if: github.event_name == 'pull_request' && (github.head_ref == 'qa/stream-continuity-v5-20261130' || github.head_ref == 'qa/engine-v5-1-continuity-20261201' || github.head_ref == 'qa/engine-v5-2-pacing-isolation-20261201')
