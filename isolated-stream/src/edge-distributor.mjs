@@ -1,4 +1,5 @@
 import {alignedTsBootstrap,keyframeBootstrapSuffix} from './live-fanout.mjs';
+import {createTsPacketFramer} from './ts-packet-framer.mjs';
 const ID=/^[a-z0-9][a-z0-9-]{0,47}$/;
 const CONTENT=/^[A-Za-z0-9_-]{1,128}$/;
 const SECRET=/^[A-Za-z0-9_-]{32,128}$/;
@@ -16,11 +17,11 @@ function fail(res,status,code){
 export function createEdgeDistributor({localEdge,origins,getRoute,authorizeViewer,
  fetchImpl=fetch,maxFeeds=32,maxViewers=512,maxPerFeed=256,
  queueBytes=1024*1024,bootstrapBytes=256*1024,bootstrapAgeMs=1500,
- firstByteMs=8000,idleReadMs=10000,routeTimeoutMs=2000,clock=()=>performance.now()}={}){
+ firstByteMs=8000,idleReadMs=10000,routeTimeoutMs=2000,transportIntegrity=false,clock=()=>performance.now()}={}){
  const bounded=(v,min,max)=>Number.isSafeInteger(v)&&v>=min&&v<=max;
  if(typeof localEdge!=='string'||!ID.test(localEdge)||!origins||typeof origins!=='object'||
     typeof getRoute!=='function'||typeof authorizeViewer!=='function'||typeof fetchImpl!=='function'||
-    typeof clock!=='function'||!bounded(maxFeeds,1,64)||!bounded(maxViewers,1,32768)||
+    typeof clock!=='function'||typeof transportIntegrity!=='boolean'||!bounded(maxFeeds,1,64)||!bounded(maxViewers,1,32768)||
     !bounded(maxPerFeed,1,512)||!bounded(queueBytes,65536,4194304)||
     !bounded(bootstrapBytes,564,1048576)||!bounded(bootstrapAgeMs,100,3000)||
     !bounded(firstByteMs,100,15000)||!bounded(idleReadMs,100,30000)||
@@ -84,6 +85,7 @@ export function createEdgeDistributor({localEdge,origins,getRoute,authorizeViewe
  }
  async function pump(row,route,peer){
   let reader;
+  const framer=transportIntegrity?createTsPacketFramer():null;
   try{
    deadline(row,firstByteMs);counts.originRequests++;
    const response=await fetchImpl(peer.base+'/internal/v6/edge-media/'+row.content,{
@@ -102,7 +104,9 @@ export function createEdgeDistributor({localEdge,origins,getRoute,authorizeViewe
     if(!part.value?.length)continue;
     deadline(row,idleReadMs);
     // Bound retained bootstrap even when origin returns a large chunk.
-    const bytes=Buffer.from(part.value);
+    const raw=Buffer.from(part.value);
+    const bytes=framer?framer.push(raw):raw;
+    if(!bytes.length)continue;
     const tail=Buffer.from(bytes.subarray(Math.max(0,bytes.length-bootstrapBytes)));
     row.tail.push({bytes:tail,at:clock()});row.tailBytes+=tail.length;prune(row);
     for(const res of [...row.viewers]){
@@ -112,6 +116,7 @@ export function createEdgeDistributor({localEdge,origins,getRoute,authorizeViewe
    }
   }catch{if(!row.controller.signal.aborted)counts.originFailures++}
   finally{
+   framer?.finish();
    clearTimeout(row.timer);stop(row);
    if(reader){try{await reader.cancel()}catch{}finally{try{reader.releaseLock()}catch{}}}
    if(retiring.get(row.content)===row)retiring.delete(row.content);
