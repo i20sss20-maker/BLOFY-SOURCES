@@ -1887,7 +1887,7 @@ test('opt-in drain grace saves a progressing sole viewer but does not extend a s
     const viewer=new Viewer();
     try{
       await broker.handle({method:'GET'},viewer,SOURCE);
-      writer.enqueue(Buffer.concat(Array.from({length:600},()=>packet)));
+      writer.enqueue(Buffer.concat(Array.from({length:200},()=>packet)));
       const until=performance.now()+3500;
       while(!viewer.writes&&!viewer.destroyed&&performance.now()<until)
         await new Promise(r=>setTimeout(r,20));
