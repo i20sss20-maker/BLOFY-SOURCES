@@ -12,3 +12,12 @@ a response has been returned or media has been delivered. The existing
 HTTPS path stays default. This cooldown is process-wide and conservative;
 further per-feed isolation and trusted proof integration are required.
 No live flag, firewall, database or customer configuration changed.
+
+## Bounded viewer failure and transport cleanup isolation
+An edge first-byte or idle deadline now ends affected viewers immediately
+even if an injected transport ignores abort. The retiring feed continues
+to occupy its slot until the reader settles. A rejected nonterminal reader
+cancellation quarantines the slot, rather than granting a replacement.
+A terminal read (EOF/error) proves only local reader termination, not
+provider-wide release. Tests exercise a hung channel alongside healthy
+media and explicit failed cleanup. No source release authority bypass.

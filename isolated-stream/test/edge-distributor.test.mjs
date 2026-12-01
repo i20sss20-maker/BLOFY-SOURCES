@@ -150,3 +150,51 @@ test('V6.5 edge performance counters measure shared arrival and fanout separatel
   assert.equal(h.calls(),1);
  });
 });
+
+test('V6.4 stalled channel times out independently while another channel continues', {timeout:8000},async()=>{
+ const streams=new Map(),calls=new Map();
+ const d=createEdgeDistributor({...baseConfig,firstByteMs:300,idleReadMs:1000,
+  getRoute:async()=>({origin:'engine-02',epoch:7,grant:'fixture'}),
+  fetchImpl:async(url,opts)=>{
+   const id=url.split('/').at(-1);calls.set(id,(calls.get(id)||0)+1);
+   return new Response(new ReadableStream({start(c){
+    streams.set(id,c);
+    if(id==='healthy')c.enqueue(ts);
+    // The stalled transport deliberately ignores cancellation until cleanup.
+    if(id==='healthy')opts.signal.addEventListener('abort',()=>{try{c.close()}catch{}},{once:true});
+   }}),{headers:{'content-type':'video/mp2t'}});
+  }});
+ const s=http.createServer((req,res)=>void d.handle(req,res,req.url.slice(1)));
+ s.listen(0,'127.0.0.1');await once(s,'listening');
+ const open=id=>fetch('http://127.0.0.1:'+s.address().port+'/'+id,{headers:{'x-test-auth':'yes'}});
+ let healthy;
+ try{
+  const waiting=open('stalled');
+  healthy=(await open('healthy')).body.getReader();
+  assert.deepEqual(await readPrefix(healthy,ts.length),ts);
+  const failed=await waiting;assert.equal(failed.status,503);await failed.text();
+  assert.equal(d.stats().retiringFeeds,1);
+  const blocked=await open('stalled');assert.equal(blocked.status,503);
+  assert.equal((await blocked.json()).code,'edge_origin_release_pending');
+  streams.get('healthy').enqueue(nextTs);
+  assert.deepEqual(await readPrefix(healthy,nextTs.length),nextTs);
+  assert.equal(calls.get('healthy'),1);assert.equal(calls.get('stalled'),1);
+  assert.equal(d.stats().viewers,1);assert.equal(d.stats().performance.firstMediaTimeouts,1);
+  streams.get('stalled').close();await until(()=>d.stats().retiringFeeds===0);
+ }finally{d.close();try{streams.get('stalled')?.close()}catch{};await healthy?.cancel().catch(()=>{});
+  s.closeAllConnections();await new Promise(r=>s.close(r))}
+});
+test('V6.4 rejected nonterminal reader cancellation quarantines retiring slot', {timeout:8000},async()=>{
+ // A pending read resolves after deadline, then its cancel hook fails.
+ let upstream;
+ await harness(async h=>{
+  const r=await h.open();const a=h.reader(r);await a.read();
+  await a.cancel();await until(()=>h.d.stats().retiringFeeds===1);
+  upstream.enqueue(nextTs);
+  await until(()=>h.d.stats().unconfirmedOriginCleanup===1);
+  assert.equal(h.d.stats().retiringFeeds,1);
+  const blocked=await h.open();assert.equal(blocked.status,503);
+  assert.equal((await blocked.json()).code,'edge_origin_release_pending');
+ },{fetchImpl:async()=>new Response(new ReadableStream({start(c){upstream=c;c.enqueue(ts)},
+  cancel(){throw Error('release_unknown')}}),{headers:{'content-type':'video/mp2t'}})});
+});

@@ -46,7 +46,7 @@ export function createEdgeDistributor({localEdge,origins,getRoute,authorizeViewe
  const retiring=new Map();
  let closed=false,viewers=0;
  const counts={originRequests:0,accepted:0,denied:0,capacityDenied:0,
-  slowViewerDisconnects:0,originFailures:0,joinBootstrapHits:0,joinBootstrapKeyframeHints:0};
+  slowViewerDisconnects:0,originFailures:0,unconfirmedOriginCleanup:0,joinBootstrapHits:0,joinBootstrapKeyframeHints:0};
  const perf={firstMediaSamples:0,firstMediaTotalMs:0,firstMediaMaxMs:0,firstMediaTimeouts:0,
   idleTimeouts:0,mediaBytes:0,viewerBytesQueued:0,peakViewers:0,peakFeeds:0,peakViewerQueueBytes:0};
  const integrityTotals={sessions:0,framingFailures:0,packets:0,counterGaps:0,repeatedCounters:0,
@@ -89,10 +89,10 @@ export function createEdgeDistributor({localEdge,origins,getRoute,authorizeViewe
  }
  function deadline(row,ms){
   clearTimeout(row.timer);
-  row.timer=setTimeout(()=>{if(row.firstMediaAt===null)perf.firstMediaTimeouts++;else perf.idleTimeouts++;row.controller.abort()},ms);row.timer.unref?.();
+  row.timer=setTimeout(()=>{if(row.firstMediaAt===null)perf.firstMediaTimeouts++;else perf.idleTimeouts++;stop(row)},ms);row.timer.unref?.();
  }
  async function pump(row,route,peer){
-  let reader;
+  let reader,readerTerminal=false;
   const framer=transportIntegrity?createTsPacketFramer():null;
   const continuity=framer?createTsContinuityMonitor():null;
   const pcr=framer?createTsClockProbe():null;
@@ -110,8 +110,10 @@ export function createEdgeDistributor({localEdge,origins,getRoute,authorizeViewe
    }
    reader=response.body.getReader();
    while(!row.controller.signal.aborted){
-    const part=await reader.read();
-    if(part.done||row.controller.signal.aborted)break;
+    let part;
+    try{part=await reader.read()}catch(error){readerTerminal=true;throw error}
+    if(part.done){readerTerminal=true;break}
+    if(row.controller.signal.aborted)break;
     if(!part.value?.length)continue;
     // Reset media deadline only after complete framed media is available.
     // Bound retained bootstrap even when origin returns a large chunk.
@@ -143,7 +145,9 @@ export function createEdgeDistributor({localEdge,origins,getRoute,authorizeViewe
     integrityTotals.pcrSamples+=p.samples;integrityTotals.pcrBackward+=p.backwardWithin;integrityTotals.pcrForward+=p.forwardWithin;
    }
    clearTimeout(row.timer);stop(row);
-   if(reader){try{await reader.cancel()}catch{}finally{try{reader.releaseLock()}catch{}}}
+   let cleanupConfirmed=true;
+   if(reader){try{if(!readerTerminal)await reader.cancel()}catch{cleanupConfirmed=false}finally{try{reader.releaseLock()}catch{cleanupConfirmed=false}}}
+   if(!cleanupConfirmed){counts.unconfirmedOriginCleanup++;return}
    if(retiring.get(row.content)===row)retiring.delete(row.content);
   }
  }
