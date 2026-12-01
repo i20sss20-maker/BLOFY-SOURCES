@@ -2174,3 +2174,42 @@ test('adaptive pacing detects mixed short transient flaps without penalizing a r
  assert.equal(relayFlapStreak(streak,'fanout_upstream_ended',60000,200),0);
  assert.equal(relayFlapStreak(0,'relay_private_origin',null,null),0);
 });
+
+test('async response error during upstream idle affects only the failed viewer',{timeout:5000},async()=>{
+ let writer,calls=0;
+ const broker=createLiveFanout({
+  minViewersToStart:2,reconnectOnUpstreamEnd:true,
+  lookup:async()=>[{address:'8.8.8.8',family:4}],
+  acquireIngressHold:async()=>({ok:true,close:async()=>true}),
+  fetchImpl:async()=>{calls++;return new Response(new ReadableStream({start(c){writer=c}}));}
+ });
+ class Viewer extends EventEmitter{
+  headersSent=false;destroyed=false;writableEnded=false;writableLength=0;writes=[];
+  writeHead(){this.headersSent=true}
+  write(bytes){this.writes.push(Buffer.from(bytes));return true}
+  destroy(){this.destroyed=true;this.emit('close')}
+  end(){this.writableEnded=true;this.emit('close')}
+ }
+ const bad=new Viewer(),good=new Viewer();
+ const until=async predicate=>{
+  for(let i=0;i<200&&!predicate();i++)await new Promise(r=>setTimeout(r,5));
+  assert.ok(predicate());
+ };
+ try{
+  await broker.handle({method:'GET'},bad,SOURCE);
+  await broker.handle({method:'GET'},good,SOURCE);
+  await until(()=>writer);
+  writer.enqueue(packet);await until(()=>good.writes.length===1);
+  bad.emit('error',Error('private transport details'));
+  bad.emit('error',Error('duplicate error'));
+  assert.equal(bad.destroyed,true);
+  assert.equal(broker.stats().viewers,1);
+  writer.enqueue(packet);await until(()=>good.writes.length===2);
+  assert.deepEqual(good.writes,[packet,packet]);
+  const s=broker.stats();
+  assert.equal(calls,1);assert.equal(s.upstreamReconnects,0);
+  assert.equal(s.viewerTransportErrors,1);
+  assert.ok(s.recentIncidents.some(e=>e.kind==='viewer_transport_error'));
+  assert.ok(!JSON.stringify(s).includes('private transport details'));
+ }finally{broker.close()}
+});
