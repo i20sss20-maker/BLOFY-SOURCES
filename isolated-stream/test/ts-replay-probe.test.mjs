@@ -40,3 +40,23 @@ test('same-session repeated data is not a reconnect match',()=>{
   const p=createTsReplayProbe();p.beginSession();feed(p,seq(1,40));feed(p,seq(1,40));
   assert.equal(p.summary().comparedWindows,0);assert.equal(p.summary().boundariesWithMatch,0);
 });
+
+
+test('V5.1 ordered evidence distinguishes continuous replay from isolated or reordered windows',()=>{
+ const p=createTsReplayProbe();p.beginSession();feed(p,seq(1,40));
+ p.beginSession();feed(p,seq(25,40));
+ assert.equal(p.summary().currentLongestOrderedRun,9);
+ assert.equal(p.summary().packetSuppressionEnabled,false);
+ const q=createTsReplayProbe();q.beginSession();feed(q,seq(1,60));
+ q.beginSession();feed(q,[...seq(40,8),999,...seq(10,8),998,...seq(25,8)]);
+ assert.equal(q.summary().matchedWindows,3);
+ assert.equal(q.summary().currentLongestOrderedRun,1);
+ assert.equal(q.summary().decodedVideoVerified,false);
+});
+
+test('V5.1 ordered replay evidence remains correct after the bounded ring wraps',()=>{
+ const p=createTsReplayProbe();p.beginSession();feed(p,seq(1,5000));
+ p.beginSession();feed(p,seq(4977,40));
+ assert.equal(p.summary().currentLongestOrderedRun,17);
+ assert.equal(p.summary().retainedWindows,33);
+});

@@ -8,8 +8,15 @@ export function createTsReplayProbe(){
   let tail=Buffer.alloc(0),locked=false,videoPid=null,run=[];
   let ring=[],ringAt=0,previous=new Set(),matched=new Set(),headPackets=0;
   let sessions=0,comparedWindows=0,matchedWindows=0,boundariesWithMatch=0;
+  let previousOrder=new Map(),lastMatchedPosition=-1,lastMatchedPacket=-1,orderedRun=0,longestOrderedRun=0,currentLongestOrderedRun=0;
   function beginSession(){
-    previous=new Set(ring);ring=[];ringAt=0;matched=new Set();
+    const ordered=ring.length===LIMIT?[...ring.slice(ringAt),...ring.slice(0,ringAt)]:ring;
+    previous=new Set(ordered);previousOrder=new Map();
+    for(let i=0;i<ordered.length;i++){
+      const key=ordered[i];previousOrder.set(key,previousOrder.has(key)?-1:i);
+    }
+    lastMatchedPosition=-1;lastMatchedPacket=-1;orderedRun=0;currentLongestOrderedRun=0;
+    ring=[];ringAt=0;matched=new Set();
     tail=Buffer.alloc(0);locked=false;videoPid=null;run=[];headPackets=0;sessions++;
   }
   function packet(b,p){
@@ -40,6 +47,15 @@ export function createTsReplayProbe(){
     else{ring[ringAt]=key;ringAt=(ringAt+1)%LIMIT;}
     if(headPackets<=LIMIT&&previous.size){
       comparedWindows++;
+      // Distinguish isolated/reordered matches from a contiguous repeated
+      // sequence. Ambiguous repeated windows cannot establish order.
+      const position=previousOrder.get(key);
+      if(position!==undefined&&position>=0){
+        orderedRun=position===lastMatchedPosition+1&&headPackets===lastMatchedPacket+1?orderedRun+1:1;
+        lastMatchedPosition=position;lastMatchedPacket=headPackets;
+        currentLongestOrderedRun=Math.max(currentLongestOrderedRun,orderedRun);
+        longestOrderedRun=Math.max(longestOrderedRun,orderedRun);
+      }else{orderedRun=0;lastMatchedPosition=-1;lastMatchedPacket=-1;}
       if(previous.has(key)&&!matched.has(key)){
         if(!matched.size)boundariesWithMatch++;
         matched.add(key);matchedWindows++;
@@ -63,6 +79,7 @@ export function createTsReplayProbe(){
   }
   function summary(){return {scope:'exact_video_ts_payload_windows',decodedVideoVerified:false,
     sessions,comparedWindows,matchedWindows,boundariesWithMatch,currentBoundaryMatches:matched.size,
-    windowPackets:RUN,retainedWindows:ring.length,comparisonLimitPackets:LIMIT};}
+    windowPackets:RUN,retainedWindows:ring.length,comparisonLimitPackets:LIMIT,
+    longestOrderedRun,currentLongestOrderedRun,packetSuppressionEnabled:false};}
   return {beginSession,push,summary};
 }

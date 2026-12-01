@@ -7,6 +7,7 @@ import {pipeline} from 'node:stream/promises';
 import {vodResumePlan,resumableVodBody} from './vod-safe-resume.mjs';
 import {assertPublicMediaUrl} from './relay-guard.mjs';
 import {createLiveFanout} from './live-fanout.mjs';
+import {createStreamingTsRemux} from './streaming-ts-remux.mjs';
 import {createRelayIngressFence} from './engine-ingress-fence.mjs';
 import {createRelayIngressHold} from './engine-ingress-hold.mjs';
 import {createRelayRuntimeLease} from './relay-runtime-lease.mjs';
@@ -65,6 +66,16 @@ function permittedReturnHeaders(response){
     if(v)headers[name]=v;
   }
   return headers;
+}
+// Preserve the default guard and allow only a bounded operator-controlled
+// queue experiment. Invalid configuration fails before serving media.
+export function relayViewerQueueLimit(value){
+  if(value===undefined)return 2*1024*1024;
+  if(typeof value!=='string'||!/^\d+$/.test(value))throw new Error('relay_viewer_queue_invalid');
+  const bytes=Number(value);
+  if(!Number.isSafeInteger(bytes)||bytes<512*1024||bytes>4*1024*1024)
+    throw new Error('relay_viewer_queue_invalid');
+  return bytes;
 }
 export function createRelayBroker({
   sharedToken='',fetchImpl=fetch,lookup,clock=Date.now,issueToken=()=>randomBytes(24).toString('hex'),
@@ -146,13 +157,26 @@ export function createRelayBroker({
   }
   const directControllers=new Set();
   const rejectDrain=res=>respond(res,503,{ok:false,code:'relay_draining'},{'retry-after':'3'});
+  const remuxCanary=runtimeLeaseEnv.BLOFY_RELAY_REMUX_CANARY==='1';
+  const remuxScope=runtimeLeaseEnv.BLOFY_RELAY_REMUX_CANARY_SCOPE;
+  if(remuxCanary&&(!sharedLiveEnabled||!UUID.test(String(remuxScope||''))||runtimeLeaseEnv.BLOFY_RELAY_TS_DISCONTINUITY!=='1'))
+    throw new Error('relay_remux_canary_config_invalid');
   const fanout=createLiveFanout({fetchImpl,lookup,firstByteTimeoutMs,maxFeeds:sharedLiveMaxFeeds,maxViewersPerFeed:sharedLiveMaxViewersPerFeed,maxTotalViewers:sharedLiveMaxTotalViewers,
     redirectSourceOrigin,reconnectOnUpstreamEnd:sharedLiveEnabled===true,
+    maxViewerQueueBytes:relayViewerQueueLimit(runtimeLeaseEnv.BLOFY_RELAY_VIEWER_QUEUE_BYTES),
+    outputClockEvidence:runtimeLeaseEnv.BLOFY_RELAY_OUTPUT_CLOCK_PROBE==='1',
+    // Explicit opt-in; production behavior is unchanged by default.
+    extendedRecovery:runtimeLeaseEnv.BLOFY_RELAY_EXTENDED_RECOVERY==='1',
+    progressAwarePacing:runtimeLeaseEnv.BLOFY_RELAY_PROGRESS_PACING==='1',
+    maxReconnectAttempts:runtimeLeaseEnv.BLOFY_RELAY_EXTENDED_RECOVERY==='1'?5:3,
     initialTransientRetries:sharedLiveEnabled===true?1:0,
     reconnectDiscontinuity:runtimeLeaseEnv.BLOFY_RELAY_TS_DISCONTINUITY==='1',
     replayEvidence:runtimeLeaseEnv.BLOFY_RELAY_TS_REPLAY_EVIDENCE==='1',
     adaptiveFlapPacing:runtimeLeaseEnv.BLOFY_RELAY_ADAPTIVE_FLAP_PACING==='1',
     smartBootstrap:runtimeLeaseEnv.BLOFY_RELAY_SMART_BOOTSTRAP==='1',
+    keyframeBootstrap:runtimeLeaseEnv.BLOFY_RELAY_KEYFRAME_BOOTSTRAP==='1',
+    experimentalRemuxFactory:remuxCanary?createStreamingTsRemux:null,
+    experimentalRemuxSourceScope:remuxCanary?remuxScope:null,
     onEvent:onSharedLiveEvent,acquireIngressHold:acquireTrackedHold});
   const enabled=typeof sharedToken==='string'&&sharedToken.length>=32;
   // Cross-origin media hops are OFF unless explicitly allowed by operator for

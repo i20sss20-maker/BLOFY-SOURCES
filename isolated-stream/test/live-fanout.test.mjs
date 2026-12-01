@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import {once,EventEmitter} from 'node:events';
-import {createLiveFanout,relayRetryDelayMs,relayViewerPaceDeadline,relayFlapDelayMs,alignedTsBootstrap} from '../src/live-fanout.mjs';
+import {PassThrough} from 'node:stream';
+import {createRelayBroker,relayViewerQueueLimit} from '../src/relay-broker.mjs';
+import {createLiveFanout,relayRetryDelayMs,relayOutageDelayMs,liveAccountCollisionEvidence,relayViewerPaceDeadline,relayFlapDelayMs,alignedTsBootstrap,keyframeBootstrapSuffix} from '../src/live-fanout.mjs';
 
 test('concurrent feed retries are staggered and remain bounded',()=>{
   assert.equal(relayRetryDelayMs(1,1,1),250);
@@ -1445,9 +1447,12 @@ test('opt-in TS reconnect sends discontinuity before new payload and keeps raw P
   assert.equal(stats.reconnectDiscontinuityMarkedPids,1);
   assert.equal(stats.channels[0].transportClock.backwardAcross,1);
   assert.equal(stats.channels[0].transportClock.signalledDiscontinuities,0);
+  assert.equal(stats.channels[0].outputTransportClock.backwardAcross,0);
+  assert.equal(stats.channels[0].outputTransportClock.signalledDiscontinuities,1);
+  assert.equal(stats.channels[0].outputTransportClock.decodedVideoVerified,false);
   assert.equal(calls,2);
   await reader.cancel();
- },{reconnectOnUpstreamEnd:true,reconnectDiscontinuity:true,fetchImpl:async()=>{
+ },{reconnectOnUpstreamEnd:true,reconnectDiscontinuity:true,outputClockEvidence:true,fetchImpl:async()=>{
    calls++;return new Response(new ReadableStream({start(c){if(calls===1){writer=c;c.enqueue(before)}else c.enqueue(after)}}));
  }});
 });
@@ -1550,4 +1555,349 @@ test('V5 recovery counter waits for actual queued TS rather than a split first p
       if(calls===1){first=c;c.enqueue(bytes)}else{second=c;c.enqueue(bytes.subarray(0,50))}
     }}));
   }});
+});
+
+
+test('V5.1 queue tuning preserves default and rejects unsafe values',()=>{
+  assert.equal(relayViewerQueueLimit(undefined),2097152);
+  assert.equal(relayViewerQueueLimit('3145728'),3145728);
+  assert.equal(relayViewerQueueLimit('4194304'),4194304);
+  for(const value of ['0','524287','4194305','Infinity','3e6','',null])
+    assert.throws(()=>relayViewerQueueLimit(value),/relay_viewer_queue_invalid/);
+  const broker=createRelayBroker({runtimeLeaseEnv:{BLOFY_RELAY_VIEWER_QUEUE_BYTES:'3145728'},sharedLiveEnabled:true});
+  assert.equal(broker.stats().fanout.maxViewerQueueBytes,3145728);
+});
+
+
+test('V5.1 clean source EOF reports bounded byte/framing evidence without source metadata',{timeout:6000},async()=>{
+ let calls=0,writer;
+ await service(async(base,fanout)=>{
+  const response=await fetch(base+'/live');const reader=response.body.getReader();
+  assert.equal((await reader.read()).done,false);
+  writer.close();
+  const deadline=Date.now()+3000;
+  while(!fanout.stats().channels[0]?.lastUpstreamEnd){
+   assert.ok(Date.now()<deadline);await new Promise(r=>setTimeout(r,10));
+  }
+  const evidence=fanout.stats().channels[0].lastUpstreamEnd;
+  assert.deepEqual(evidence,{reason:'fanout_upstream_ended',status:200,framing:'content_length',declaredBytes:packet.length,receivedBytes:packet.length,redirectHops:0,lengthMatched:true});
+  assert.doesNotMatch(JSON.stringify(evidence),/licensed\.example|secret-header/);
+  await reader.cancel();
+ },{reconnectOnUpstreamEnd:true,fetchImpl:async()=>{
+  calls++;return new Response(new ReadableStream({start(c){if(calls===1)writer=c;c.enqueue(packet)}}),{headers:{'content-length':String(packet.length),'x-private-test':'secret-header'}});
+ }});
+});
+
+
+test('V5.1 150 healthy simulated viewers across three licensed feeds survive isolated EOF and a slow peer',{timeout:12000},async()=>{
+ const writers={},starts={a:0,b:0,c:0},active={a:0,b:0,c:0},peak={a:0,b:0,c:0};
+ const scopes={a:'550e8400-e29b-41d4-a716-446655440000',b:'550e8400-e29b-41d4-a716-446655440001',c:'550e8400-e29b-41d4-a716-446655440002'};
+ const broker=createLiveFanout({
+  maxFeeds:3,maxViewersPerFeed:64,maxTotalViewers:180,maxViewerQueueBytes:3145728,
+  reconnectOnUpstreamEnd:true,adaptiveFlapPacing:true,smartBootstrap:true,
+  lookup:async()=>[{address:'8.8.8.8',family:4}],
+  acquireIngressHold:async()=>({ok:true,close:async()=>true}),
+  fetchImpl:async url=>{
+   const k=url.pathname.slice(-4,-3);starts[k]++;active[k]++;peak[k]=Math.max(peak[k],active[k]);
+   let done=false;const finish=()=>{if(!done){done=true;active[k]--;}};
+   return new Response(new ReadableStream({start(controller){writers[k]={controller,close(){finish();controller.close()}}},cancel(){finish()}}),{headers:{'content-type':'video/mp2t'}});
+  }
+ });
+ class Viewer extends EventEmitter{
+  headersSent=false;destroyed=false;writableEnded=false;lastMark=null;writes=0;
+  constructor(slow=false){super();this.slow=slow}
+  get writableLength(){return this.slow?3145728:0}
+  writeHead(status){assert.equal(status,200);this.headersSent=true}
+  write(bytes){this.writes++;this.lastMark=bytes[1];return !this.slow}
+  destroy(){this.destroyed=true;this.emit('close')}
+  end(){this.writableEnded=true;this.emit('close')}
+ }
+ const groups=Object.fromEntries(Object.keys(scopes).map(k=>[k,Array.from({length:50},()=>new Viewer())]));
+ const slow=new Viewer(true);
+ const until=async fn=>{const deadline=performance.now()+5000;while(!fn()&&performance.now()<deadline)await new Promise(r=>setTimeout(r,5));assert.ok(fn(),'bounded load progress')};
+ const attach=(k,v)=>broker.handle({method:'GET'},v,'https://licensed.example/live/account/'+k+'.ts',{licensedSourceId:scopes[k],providerMaxConcurrentFeeds:1});
+ const send=(k,mark)=>{const bytes=Buffer.from(packet);bytes[1]=mark;writers[k].controller.enqueue(bytes)};
+ try{
+  for(const k of Object.keys(groups))for(const v of groups[k])await attach(k,v);
+  await attach('a',slow);
+  await until(()=>Object.keys(writers).length===3);
+  assert.equal(broker.stats().viewers,151);
+  for(const k of Object.keys(groups))send(k,1);
+  await until(()=>slow.destroyed&&Object.values(groups).flat().every(v=>v.lastMark===1));
+  assert.equal(broker.stats().viewers,150);
+  const old=writers.a;old.close();
+  send('b',2);send('c',2);
+  await until(()=>groups.b.every(v=>v.lastMark===2)&&groups.c.every(v=>v.lastMark===2));
+  await until(()=>writers.a!==old);
+  send('a',2);
+  await until(()=>groups.a.every(v=>v.lastMark===2));
+  const stats=broker.stats();
+  assert.equal(stats.activeFeeds,3);assert.equal(stats.viewers,150);
+  assert.equal(stats.peakViewersOnOneFeed,51);
+  assert.equal(stats.slowViewerDisconnects,1);
+  assert.equal(stats.reconnectRecovered,1);
+  assert.deepEqual(starts,{a:2,b:1,c:1});assert.deepEqual(peak,{a:1,b:1,c:1});
+  assert.ok(Object.values(groups).flat().every(v=>v.writes===2&&!v.destroyed&&!v.writableEnded));
+  assert.equal(stats.totalViewerLimitRejections,0);
+ }finally{broker.close()}
+});
+
+
+test('V5.1 bootstrap prefers most recent PAT and video random-access hint, preserves exact live tail',()=>{
+ const pat=()=>{const b=Buffer.alloc(188,0xff);b[0]=0x47;b[1]=0x40;b[2]=0;b[3]=0x10;b[4]=0;
+  b[5]=0;b[6]=0xb0;b[7]=13;b[8]=0;b[9]=1;b[10]=0xc1;b[11]=0;b[12]=0;return b};
+ const pes=(id=0xe0,random=true)=>{const b=Buffer.alloc(188,0x55);b[0]=0x47;b[1]=0x41;b[2]=0;b[3]=0x30;b[4]=1;b[5]=random?0x40:0;
+  b[6]=0;b[7]=0;b[8]=1;b[9]=id;return b};
+ const tail=Buffer.from([0x47,0x01,0x00]);
+ const first=Buffer.concat([pes(),pat(),pes(),pes(0xc0)]);
+ const latest=Buffer.concat([pat(),pes(),pes(0xe0,false),tail]);
+ const whole=Buffer.concat([first,latest]);
+ const selected=keyframeBootstrapSuffix(whole);
+ assert.equal(selected.selected,true);assert.deepEqual(selected.bytes,latest);
+ for(const data of [Buffer.concat([pes(),pes()]),Buffer.concat([pat(),pes(0xc0)]),Buffer.concat([pat(),pes(0xe0,false)])]){
+  const fallback=keyframeBootstrapSuffix(data);assert.equal(fallback.selected,false);assert.deepEqual(fallback.bytes,data);
+ }
+ const malformed=Buffer.from(whole);malformed[188]=0;
+ assert.equal(keyframeBootstrapSuffix(malformed).selected,false);
+});
+
+
+test('V5.1 experimental fanout retains one remux worker across sequential source EOF',{timeout:8000},async()=>{
+ let calls=0,workers=0,stops=0,first;
+ const fixture=mark=>{
+  const b=Buffer.alloc(188*3,mark);
+  for(let p=0;p<b.length;p+=188){b[p]=0x47;b[p+1]=0;b[p+2]=0x64;b[p+3]=0x10|((p/188)&15);}
+  return b;
+ };
+ const a=fixture(0x33),b=fixture(0x44);
+ await service(async(base,fanout)=>{
+  const response=await fetch(base+'/live');assert.equal(response.status,200);
+  const reader=response.body.getReader();
+  const readUntil=async(expected)=>{
+   const parts=[];let n=0;
+   while(n<expected.length){const v=await reader.read();assert.equal(v.done,false);parts.push(Buffer.from(v.value));n+=v.value.length;}
+   assert.deepEqual(Buffer.concat(parts),expected);
+  };
+  // The fake worker deliberately changes a payload byte in every output:
+  // any bypass of its output would fail the byte-for-byte checks.
+  const transformed=bytes=>{const copy=Buffer.from(bytes);for(let p=0;p<copy.length;p+=188)if(copy[p+3]&0x10)copy[p+4]^=1;return copy};
+  await readUntil(transformed(a));first.close();
+  const marker=Buffer.alloc(188,0xff);marker[0]=0x47;marker[1]=0;marker[2]=0x64;marker[3]=0x2f;marker[4]=183;marker[5]=0x80;
+  await readUntil(transformed(Buffer.concat([marker,b])));
+  const stats=fanout.stats();
+  assert.equal(workers,1);assert.equal(calls,2);
+  assert.equal(stats.experimentalRemuxWorkersStarted,1);
+  assert.equal(stats.experimentalRemuxOutputBytes,a.length+marker.length+b.length);
+  assert.equal(stats.experimentalRemuxFailures,0);
+  assert.equal(stats.reconnectRecovered,0,'input acceptance is not verified playback recovery');
+  await reader.cancel();
+ },{maxFeeds:1,reconnectOnUpstreamEnd:true,reconnectDiscontinuity:true,
+   experimentalRemuxFactory:()=>{
+    workers++;const output=new PassThrough();let stopped=false;
+    return {output,async write(bytes){const copy=Buffer.from(bytes);for(let p=0;p<copy.length;p+=188)if(copy[p+3]&0x10)copy[p+4]^=1;output.write(copy);},
+      async stop(){if(!stopped){stopped=true;stops++;output.destroy();}}};
+   },fetchImpl:async()=>{calls++;return new Response(new ReadableStream({start(c){if(calls===1){first=c;c.enqueue(a)}else c.enqueue(b)}}));}
+ });
+ assert.equal(stops,1);
+});
+
+test('V5.1 experimental remux requires bounded feeds and explicit discontinuity mode',()=>{
+ const factory=()=>{throw Error('must not spawn')};
+ assert.throws(()=>createLiveFanout({experimentalRemuxFactory:factory}),/fanout_experimental_remux_invalid/);
+ assert.throws(()=>createLiveFanout({maxFeeds:5,reconnectDiscontinuity:true,experimentalRemuxFactory:factory}),/fanout_experimental_remux_invalid/);
+});
+
+
+test('V5.1 experimental remux stalls are bounded even when worker accepts every write',{timeout:6000},async()=>{
+ let now=1000,writes=0,stops=0,upstreamCalls=0;
+ const chunk=Buffer.alloc(188*350,0x55);
+ for(let p=0;p<chunk.length;p+=188){chunk[p]=0x47;chunk[p+1]=0;chunk[p+2]=0x64;chunk[p+3]=0x10|((p/188)&15);}
+ const broker=createLiveFanout({
+  clock:()=>now,maxFeeds:1,reconnectOnUpstreamEnd:true,reconnectDiscontinuity:true,
+  lookup:async()=>[{address:'8.8.8.8',family:4}],
+  acquireIngressHold:async()=>({ok:true,close:async()=>true}),
+  experimentalRemuxFactory:()=>{
+   const output=new PassThrough();let stopped=false;
+   return {output,async write(){writes++;now+=2000;},
+    async stop(){if(!stopped){stopped=true;stops++;output.destroy();}}};
+  },
+  fetchImpl:async()=>{upstreamCalls++;return new Response(new ReadableStream({
+   start(c){for(let i=0;i<12;i++)c.enqueue(chunk);}
+  }),{headers:{'content-type':'video/mp2t'}});}
+ });
+ const viewer=new EventEmitter();
+ Object.assign(viewer,{headersSent:false,destroyed:false,writableEnded:false,writableLength:0,
+  writeHead(){this.headersSent=true;},write(){return true;},
+  end(){this.writableEnded=true;this.emit('close');},
+  destroy(){this.destroyed=true;this.emit('close');}});
+ try{
+  await broker.handle({method:'GET'},viewer,SOURCE);
+  const deadline=Date.now()+3000;
+  while(broker.stats().activeFeeds&&Date.now()<deadline)await new Promise(r=>setTimeout(r,10));
+  const stats=broker.stats();
+  assert.equal(stats.experimentalRemuxOutputStalls,1);
+  assert.equal(stats.experimentalRemuxFailures,1);
+  assert.equal(stats.experimentalRemuxOutputBytes,0);
+  assert.equal(stats.activeFeeds,0);
+  assert.equal(upstreamCalls,1);
+  assert.equal(stops,1);
+  assert.ok(writes>=7&&writes<24);
+ }finally{broker.close();}
+});
+
+
+test('V5.1 scoped remux canary preserves 16 global feeds and excludes other licensed sources',{timeout:6000},async()=>{
+ const scope='550e8400-e29b-41d4-a716-446655440000',other='550e8400-e29b-41d4-a716-446655440001';
+ let workers=0,opens=0;
+ const data=Buffer.alloc(188*3,0x55);
+ for(let p=0;p<data.length;p+=188){data[p]=0x47;data[p+1]=0;data[p+2]=0x64;data[p+3]=0x10;}
+ const broker=createLiveFanout({maxFeeds:16,reconnectDiscontinuity:true,
+  experimentalRemuxSourceScope:scope,
+  experimentalRemuxFactory:()=>{workers++;const output=new PassThrough();
+   return {output,async write(bytes){output.write(bytes)},async stop(){output.destroy()}};},
+  lookup:async()=>[{address:'8.8.8.8',family:4}],
+  acquireIngressHold:async()=>({ok:true,close:async()=>true}),
+  fetchImpl:async()=>{opens++;return new Response(new ReadableStream({start(c){c.enqueue(data)}}))}});
+ class Viewer extends EventEmitter{
+  headersSent=false;destroyed=false;writableEnded=false;writableLength=0;writes=0;status=null;
+  writeHead(status){this.headersSent=true;this.status=status}
+  write(){this.writes++;return true}
+  end(){this.writableEnded=true;this.emit('close')}
+  destroy(){this.destroyed=true;this.emit('close')}
+ }
+ const a=new Viewer(),b=new Viewer(),busy=new Viewer();
+ const attach=(v,suffix,licensedSourceId)=>broker.handle({method:'GET'},v,'https://licensed.example/live/'+suffix+'.ts',{licensedSourceId,providerMaxConcurrentFeeds:2});
+ const until=async fn=>{const deadline=Date.now()+3000;while(!fn()&&Date.now()<deadline)await new Promise(r=>setTimeout(r,10));assert.ok(fn())};
+ try{
+  await attach(a,'a',scope);await until(()=>a.writes>0);
+  await attach(b,'b',other);await until(()=>b.writes>0);
+  await attach(busy,'c',scope);await until(()=>busy.writableEnded);
+  assert.equal(busy.status,503);assert.equal(workers,1);assert.equal(opens,2);
+  await until(()=>broker.stats().activeFeeds===2);
+  assert.equal(broker.stats().maxFeeds,16);
+  assert.equal(broker.stats().viewers,2);
+ }finally{broker.close()}
+});
+
+test('V5.1 broker remux canary needs explicit licensed scope and discontinuity',()=>{
+ assert.throws(()=>createRelayBroker({sharedLiveEnabled:true,runtimeLeaseEnv:{BLOFY_RELAY_REMUX_CANARY:'1'}}),/relay_remux_canary_config_invalid/);
+ const broker=createRelayBroker({sharedLiveEnabled:true,sharedLiveMaxFeeds:16,runtimeLeaseEnv:{
+  BLOFY_RELAY_REMUX_CANARY:'1',BLOFY_RELAY_REMUX_CANARY_SCOPE:'550e8400-e29b-41d4-a716-446655440000',
+  BLOFY_RELAY_TS_DISCONTINUITY:'1'}});
+ assert.equal(broker.stats().fanout.maxFeeds,16);
+ assert.equal(broker.stats().fanout.experimentalRemuxWorkersStarted,0);
+});
+
+test('extended outage pacing is bounded, staggered and restricted to temporary failures',()=>{
+  assert.equal(relayOutageDelayMs(100,1,1,1,'fanout_upstream_ended',200),100);
+  assert.equal(relayOutageDelayMs(500,2,1,1,'provider_unavailable',503),2000);
+  assert.equal(relayOutageDelayMs(1000,3,1,1,'provider_unavailable',502),4000);
+  assert.equal(relayOutageDelayMs(2000,4,1,1,'provider_unavailable',504),8000);
+  assert.equal(relayOutageDelayMs(2000,5,1,1,'provider_unavailable',503),8000);
+  assert.equal(relayOutageDelayMs(500,2,1,1,'provider_unavailable',400),500);
+  assert.equal(relayOutageDelayMs(500,2,1,1,'provider_denied',429),500);
+  assert.notEqual(relayOutageDelayMs(500,2,1,2,'other_transport',null),
+    relayOutageDelayMs(500,2,2,2,'other_transport',null));
+});
+test('extended recovery keeps a viewer through three consecutive temporary HTTP failures',{timeout:26000},async()=>{
+  let calls=0;
+  const restored=Buffer.from(packet);restored[10]=0x55;
+  await service(async(base,fanout)=>{
+    const response=await fetch(base+'/live',{signal:AbortSignal.timeout(23000)});
+    const reader=response.body.getReader();
+    try{
+      assert.deepEqual(Buffer.from((await reader.read()).value),packet);
+      assert.deepEqual(Buffer.from((await reader.read()).value),restored);
+      assert.equal(calls,5);
+      const stats=fanout.stats();
+      assert.equal(stats.upstreamReconnects,4);
+      assert.equal(stats.reconnectExhaustions,0);
+      assert.equal(stats.viewers,1);
+      assert.ok(stats.events.some(e=>e.kind==='reconnecting'&&e.upstreamEnd?.status===503));
+    }finally{await reader.cancel();}
+  },{reconnectOnUpstreamEnd:true,extendedRecovery:true,maxReconnectAttempts:5,
+    fetchImpl:async()=>{
+      calls++;
+      if(calls===1)return new Response(packet,{headers:{'content-type':'video/mp2t'}});
+      if(calls<=4)return new Response(null,{status:503});
+      return new Response(new ReadableStream({start(c){c.enqueue(restored)}}),
+        {headers:{'content-type':'video/mp2t'}});
+    }});
+});
+test('extended recovery does not retry a permanent HTTP rejection',async()=>{
+  let calls=0;
+  await service(async(base,fanout)=>{
+    const response=await fetch(base+'/live',{signal:AbortSignal.timeout(4000)});
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()),packet);
+    assert.equal(calls,2);
+    assert.equal(fanout.stats().upstreamReconnects,1);
+    assert.ok(fanout.stats().events.some(e=>e.kind==='failed'&&e.upstreamEnd?.status===400));
+  },{reconnectOnUpstreamEnd:true,extendedRecovery:true,maxReconnectAttempts:5,
+    fetchImpl:async()=>++calls===1?new Response(packet,{headers:{'content-type':'video/mp2t'}}):new Response(null,{status:400})});
+});
+
+test('account collision evidence recognizes identical live credentials across scopes without disclosing them',()=>{
+ const a='550e8400-e29b-41d4-a716-446655440000',b='550e8400-e29b-41d4-a716-446655440001';
+ const row=(sourceUrl,licensedSourceId,providerMaxConcurrentFeeds)=>({sourceUrl,licensedSourceId,providerMaxConcurrentFeeds});
+ const rows=[
+  row('https://example.com/live/private-user/private-pass/1.ts',a,1),
+  row('https://example.com/live/private-user/private-pass/2.ts',b,1),
+  row('https://example.com/live/private-user/private-pass/3.ts',null,null),
+  row('https://example.com/live/other-user/other-pass/4.ts',a,1),
+  row('https://example.com/opaque/5.ts',null,null),
+  row('https://other.example/live/private-user/private-pass/6.ts',b,1)
+ ];
+ const e=liveAccountCollisionEvidence(rows);
+ assert.deepEqual(e,{recognizedAccounts:3,unknownFeeds:1,unscopedFeeds:2,
+   sharedAccountGroups:1,sharedAccountsAcrossScopes:1,sharedAccountsWithUnscopedFeeds:1,
+   sharedAccountsAboveKnownLimit:1,providerQuotaIndependenceVerified:false});
+ assert.doesNotMatch(JSON.stringify(e),/private-user|private-pass|example\.com|550e8400/);
+});
+test('account collision evidence does not mistake authorized multi-channel delivery for above-limit admission',()=>{
+ const scope='550e8400-e29b-41d4-a716-446655440000';
+ const rows=['1','2'].map(id=>({sourceUrl:'https://example.com/live/u/p/'+id+'.ts',licensedSourceId:scope,providerMaxConcurrentFeeds:2}));
+ const e=liveAccountCollisionEvidence(rows);
+ assert.equal(e.sharedAccountGroups,1);assert.equal(e.sharedAccountsAboveKnownLimit,0);
+ assert.equal(e.sharedAccountsAcrossScopes,0);
+ assert.equal(liveAccountCollisionEvidence([{sourceUrl:'https://example.com/live/%FF/p/1.ts'}]).unknownFeeds,1);
+});
+
+test('opt-in drain grace saves a progressing sole viewer but does not extend a stalled viewer',{timeout:10000},async()=>{
+  for(const progressing of [true,false]){
+    let writer;
+    const upstream=new ReadableStream({start(c){writer=c}});
+    const broker=createLiveFanout({
+      lookup:async()=>[{address:'8.8.8.8',family:4}],
+      acquireIngressHold:async()=>({ok:true,close:async()=>true}),
+      maxViewerQueueBytes:512*1024,progressAwarePacing:true,
+      fetchImpl:async()=>new Response(upstream)
+    });
+    class Viewer extends EventEmitter{
+      headersSent=false;destroyed=false;writableEnded=false;writes=0;firstAt=null;
+      writeHead(){this.headersSent=true}
+      get writableLength(){
+        this.firstAt??=performance.now();
+        const elapsed=performance.now()-this.firstAt;
+        return progressing?(elapsed>=2200?0:elapsed>=1700?480*1024:512*1024):512*1024;
+      }
+      write(){this.writes++;return true}
+      destroy(){this.destroyed=true;this.emit('close')}
+      end(){this.writableEnded=true;this.emit('close')}
+    }
+    const viewer=new Viewer();
+    try{
+      await broker.handle({method:'GET'},viewer,SOURCE);
+      writer.enqueue(Buffer.concat(Array.from({length:200},()=>packet)));
+      const until=performance.now()+3500;
+      while(!viewer.writes&&!viewer.destroyed&&performance.now()<until)
+        await new Promise(r=>setTimeout(r,20));
+      const stats=broker.stats();
+      assert.equal(stats.progressAwarePacingEnabled,true);
+      assert.equal(stats.viewerProgressGraceWaits,progressing?1:0);
+      assert.equal(viewer.writes,progressing?1:0);
+      assert.equal(viewer.destroyed,!progressing);
+      assert.equal(stats.slowViewerDisconnects,progressing?0:1);
+      assert.ok(stats.viewerPaceWaitMs<2900);
+    }finally{broker.close()}
+  }
 });
