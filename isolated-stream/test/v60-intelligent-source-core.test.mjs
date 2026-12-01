@@ -100,3 +100,38 @@ test('V6 keeps an idle warm feed when capacity exists and reuses it on rejoin', 
   assert.equal(fanout.stats().pendingSourceReleaseSlots,0);
  },{idleMs:4000});
 });
+
+test('V6 wakes on any confirmed release, even with an older slot stuck', {timeout:12000},async()=>{
+ await harness(async({open,fanout,calls,releaseA,releaseB})=>{
+  const a=await open('a');
+  await a.body.cancel();
+  await until(()=>fanout.stats().pendingSourceReleaseSlots===1);
+  const b=await open('b');
+  await b.body.cancel();
+  await until(()=>fanout.stats().pendingSourceReleaseSlots===2);
+  const waits=fanout.stats().sourceHandoffWaits;
+  const incoming=open('c');
+  await until(()=>fanout.stats().sourceHandoffWaits>waits);
+  releaseB();
+  const c=await incoming;
+  assert.equal(c.status,200);
+  assert.deepEqual(calls,['a','b','c']);
+  assert.equal(fanout.stats().pendingSourceReleaseSlots,1);
+  assert.equal(fanout.stats().reservedLicensedFeedSlots,2);
+  releaseA();
+ },{quota:2});
+});
+
+test('V6 lower quota on same-channel join constrains later admissions without evicting viewers', {timeout:12000},async()=>{
+ await harness(async({open,fanout,calls})=>{
+  const a=await open('c');
+  const joined=await open('c?quota=1');
+  assert.equal(a.status,200);assert.equal(joined.status,200);
+  const rejected=await open('d?quota=3');
+  assert.equal(rejected.status,503);
+  assert.equal((await rejected.json()).code,'fanout_source_channel_limit');
+  assert.deepEqual(calls,['c']);
+  assert.equal(fanout.stats().viewers,2);
+  assert.equal(fanout.stats().reservedLicensedFeedSlots,1);
+ });
+});

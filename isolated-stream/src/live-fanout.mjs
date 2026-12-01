@@ -253,6 +253,21 @@ export function createLiveFanout({
   // connection can take a moment to close. Never open the replacement
   // one-slot channel until the previous provider stream is released.
   const pendingSourceReleases=new Map();
+  // One change notification per source set, shared by all waiting viewers.
+  // No Promise.race listeners retained on permanently stalled releases.
+  const sourceReleaseChanges=new WeakMap();
+  function nextSourceRelease(scope){
+    const pending=pendingSourceReleases.get(scope);
+    if(!pending?.size)return Promise.resolve();
+    let change=sourceReleaseChanges.get(pending);
+    if(!change){
+      let resolve;
+      const promise=new Promise(done=>{resolve=done});
+      change={promise,resolve};
+      sourceReleaseChanges.set(pending,change);
+    }
+    return change.promise;
+  }
   // Short-lived, credential-free diagnostics for the authenticated operator:
   // an ordinal per source feed (not source URL, account, token or IP).
   let feedSequence=0;
@@ -388,6 +403,8 @@ export function createLiveFanout({
     pending.add(row);
     void row.upstreamReleasedPromise.then(()=>{
       pending.delete(row);
+      const change=sourceReleaseChanges.get(pending);
+      if(change){sourceReleaseChanges.delete(pending);change.resolve();}
       if(!pending.size&&pendingSourceReleases.get(scope)===pending)
         pendingSourceReleases.delete(scope);
     });
@@ -1192,18 +1209,23 @@ export function createLiveFanout({
       }
       // A retry for the same channel must not create a second provider
       // session while the previous one is still being cancelled.
-      const pending=state.sameKeyPending||
-        (state.occupied>=state.effectiveQuota&&state.active.length<state.effectiveQuota
-          ?state.pending[0]:null);
-      if(pending){
+      const needsRelease=()=>state.sameKeyPending||
+        (state.occupied>=state.effectiveQuota&&state.active.length<state.effectiveQuota);
+      // An unrelated release can free capacity even if the oldest slot is
+      // permanently stuck. Use a monotonic total deadline, not 1.5s per slot.
+      const waitDeadline=performance.now()+1500;
+      while(!row&&needsRelease()){
+        const remaining=Math.ceil(waitDeadline-performance.now());
+        if(remaining<=0)break;
+        const signal=state.sameKeyPending
+          ?state.sameKeyPending.upstreamReleasedPromise:nextSourceRelease(sourceScope);
         counters.sourceHandoffWaits++;
-        await waitForPendingRelease(pending.upstreamReleasedPromise,res,viewerGone);
+        const changed=await waitForPendingRelease(signal,res,viewerGone,remaining);
         if(viewerGone()){counters.abandonedViewerRequests++;return;}
         if(rejectDuringDrain(res))return;
-        // Re-evaluate synchronously: a competing request may have used the
-        // freed slot or joined the same channel while this viewer waited.
         row=feeds.get(key);
         state=sourceAdmission(sourceScope,sourceQuota,key);
+        if(!changed)break;
       }
       if(!row&&(state.sameKeyPending||
         (state.occupied>=state.effectiveQuota&&state.active.length<state.effectiveQuota))){
@@ -1267,6 +1289,10 @@ export function createLiveFanout({
         trackBudgetComplete:false,recentChunks:[],recentBytes:0,clockProbe:createTsClockProbe(),outputClockProbe:outputClockEvidence===true?createTsClockProbe():null,replayProbe:replayEvidence===true?createTsReplayProbe():null};
       feeds.set(key,row);
     }
+    // A newly accepted, stricter trusted grant must constrain subsequent
+    // admissions even when the viewer joins an already shared channel.
+    // Never disconnect existing viewers solely due to a quota change.
+    if(sourceScope)row.providerMaxConcurrentFeeds=Math.min(row.providerMaxConcurrentFeeds,sourceQuota);
     if(row.idleTimer){clearTimeout(row.idleTimer);row.idleTimer=null;}
     row.viewers.add(res);
     if(experimentalResetAfterRecoveryGapMs!==null)viewerRecoveryGaps.set(res,{joinedAt:clock(),gapMs:0});

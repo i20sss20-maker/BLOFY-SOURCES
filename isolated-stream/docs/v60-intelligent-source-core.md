@@ -20,3 +20,10 @@ Tests: synthetic HTTP fanout, pending cancellation, multiple retiring slots,
 quota changes, same-channel duplicate prevention, and warm feed reuse.
 Run npm test in isolated-stream, then CI including V5.2 regressions. Keep all
 changes on the review branch; do not deploy or merge before the final gate.
+
+Increment 2: wake bounded admission waits on any release in the source scope,
+rather than the oldest stuck slot. Same-channel retirement still requires that
+specific release. Use a monotonic 1.5-second total deadline and share one
+notification per source set. A stricter trusted quota on an accepted shared
+viewer now persists on the active feed until that reservation drains.
+Regression tests exercise both cases without provider traffic.
