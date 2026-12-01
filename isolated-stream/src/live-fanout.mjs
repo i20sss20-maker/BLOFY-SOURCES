@@ -76,6 +76,15 @@ export function relayOutageDelayMs(base,attempt,channelNumber,activeFeeds,reason
   const stagger=activeFeeds>1?(channelNumber*73)%251:0;
   return Math.max(base,Math.min(8000,1000*2**Math.min(3,Math.max(0,attempt-1))+stagger));
 }
+// Count repeated short transport stalls as well as clean EOF. A long
+// healthy media session clears the streak; permanent denials never count.
+export function relayFlapStreak(previous,reason,durationMs,status){
+  if(Number.isFinite(durationMs)&&durationMs>=60000)return 0;
+  const temporary=['fanout_upstream_ended','other_transport','fanout_read_idle_timeout','relay_origin_unresolved'].includes(reason)||
+    reason==='provider_unavailable'&&(status===408||status>=500&&status<=599);
+  if(temporary&&(durationMs===null||Number.isFinite(durationMs)&&durationMs<30000))return Math.min(6,previous+1);
+  return previous;
+}
 export function relayFlapDelayMs(base,shortEnds){
   if(shortEnds<3)return base;
   return Math.max(base,Math.min(2000,250*2**Math.min(3,shortEnds-2)));
@@ -1028,9 +1037,7 @@ export function createLiveFanout({
         const retryNumber=(everDelivered||everInputAccepted)?failedAttempts:initialFailures;
         let delay=relayRetryDelayMs(retryNumber,row.channelNumber,feeds.size,row.lastFailureReason,row.lastUpstreamMediaDurationMs);
         if(adaptiveFlapPacing===true&&(everDelivered||everInputAccepted)){
-          const duration=row.lastUpstreamMediaDurationMs;
-          if(duration!==null&&duration>=60000)shortEnds=0;
-          else if(row.lastFailureReason==='fanout_upstream_ended'&&duration!==null&&duration<30000)shortEnds=Math.min(6,shortEnds+1);
+          shortEnds=relayFlapStreak(shortEnds,row.lastFailureReason,row.lastUpstreamMediaDurationMs,row.lastUpstreamEnd?.status);
           const paced=relayFlapDelayMs(delay,shortEnds);
           if(paced>delay)counters.adaptiveFlapBackoffs++;
           delay=paced;
