@@ -71,3 +71,13 @@ CI adds real native transport with a real origin handler and broker, synthetic
 provider body, one upstream fetch, and epoch revocation. Not yet tested on
 hosts or mounted in production; cross-host TLS negotiation, restricted UDP
 endpoints, edge receiver distribution and safe HTTPS fallback still remain.
+
+## Increment 7: edge receiver distribution candidate
+Prior native authorized-origin test passed 105280 exact bytes, one upstream
+fetch, revocation and closure. Added a receiver adapter matching the existing
+edge distributor fetch contract; injected trusted negotiation supplies only
+local SRT parameters. CI exercises two independently authorized HTTP viewers,
+one native SRT session and one synthetic provider fetch. No direct provider
+fallback. Production transport remains HTTPS; negotiation is in-process in
+QA, not a mounted TLS endpoint, and sockets remain loopback-only. Cross-host
+transport and release-safe fallback are outstanding.
