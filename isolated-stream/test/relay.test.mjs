@@ -658,7 +658,7 @@ test('direct reader is unlocked after invalid first chunk or first read error',a
    upstream=new Response(new ReadableStream({
     start(controller){
      if(stage==='read-error')controller.error(Error('fixture read failure'));
-     else {controller.enqueue(Buffer.from('not media'));controller.close();}
+     else {controller.enqueue(Buffer.from('<html>fixture error</html>'));controller.close();}
     }
    }),{headers:{'content-type':'video/mp2t'}});
    return upstream;
