@@ -2213,3 +2213,40 @@ test('async response error during upstream idle affects only the failed viewer',
   assert.ok(!JSON.stringify(s).includes('private transport details'));
  }finally{broker.close()}
 });
+
+test('viewer header or end failure is isolated from healthy shared response and drain',{timeout:5000},async()=>{
+ for(const stage of ['headers','end']){
+  let writer,calls=0;
+  const broker=createLiveFanout({
+   minViewersToStart:2,reconnectOnUpstreamEnd:true,
+   lookup:async()=>[{address:'8.8.8.8',family:4}],
+   acquireIngressHold:async()=>({ok:true,close:async()=>true}),
+   fetchImpl:async()=>{calls++;return new Response(new ReadableStream({start(c){writer=c}}));}
+  });
+  class Viewer extends EventEmitter{
+   headersSent=false;destroyed=false;writableEnded=false;writableLength=0;writes=[];
+   constructor(failing){super();this.failing=failing}
+   writeHead(){if(this.failing&&stage==='headers')throw Error('private header error');this.headersSent=true}
+   write(bytes){this.writes.push(Buffer.from(bytes));return true}
+   destroy(){this.destroyed=true;this.emit('close')}
+   end(){if(this.failing&&stage==='end')throw Error('private end error');this.writableEnded=true;this.emit('close')}
+  }
+  const bad=new Viewer(true),good=new Viewer(false);
+  const until=async predicate=>{for(let i=0;i<200&&!predicate();i++)await new Promise(r=>setTimeout(r,5));assert.ok(predicate())};
+  try{
+   await broker.handle({method:'GET'},bad,SOURCE);
+   await broker.handle({method:'GET'},good,SOURCE);
+   await until(()=>writer);
+   writer.enqueue(packet);await until(()=>good.writes.length===1);
+   writer.enqueue(packet);await until(()=>good.writes.length===2);
+   assert.deepEqual(good.writes,[packet,packet]);
+   assert.equal(calls,1);assert.equal(broker.stats().upstreamReconnects,0);
+   broker.drain();
+   assert.equal(bad.destroyed,true);assert.equal(good.writableEnded,true);
+   const stats=broker.stats();
+   assert.equal(stats.activeFeeds,0);assert.equal(stats.viewers,0);
+   assert.equal(stats.viewerWriteFailures,1);
+   assert.ok(!JSON.stringify(stats).includes('private'));
+  }finally{broker.close()}
+ }
+});
