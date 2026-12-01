@@ -100,7 +100,7 @@ test('missing or invalid non-shared media metrics MUST fail closed and cannot re
  assert.equal(guard(idle,0).restart,true);
 });
 
-test('real operator watchdog reads direct clients and requires zero before restart',()=>{
- assert.match(server,/verifyStaleRelease\(snapshot\.fanout,\s*snapshot\.activeDirectMediaClients\)/);
- assert.match(server,/activeDirectMediaClients:0/);
+test('real operator watchdog reads all direct requests and requires zero before restart',()=>{
+ assert.match(server,/verifyStaleRelease\(snapshot\.fanout,\s*snapshot\.activeDirectRequests\)/);
+ assert.match(server,/activeDirectMediaClients:0,activeDirectRequests:0/);
 });
