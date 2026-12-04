@@ -59,8 +59,19 @@ async function serveAdminUi(res,pathname){
   return true;
 }
 
+const witnessRoute=process.env.BLOFY_WITNESS_ENABLED==='1'
+  ? await import('./v6-witness.mjs').then(m=>m.createWitnessRoute()).catch(()=>{
+      console.warn('BLOFY_WITNESS_MODULE_UNAVAILABLE_FAIL_CLOSED');
+      return {handle:async(req,res)=>{
+        const p=(req.url||'').split('?')[0];
+        if(p!=='/v6/fence-journal'&&!p.startsWith('/v6/fence-journal/'))return false;
+        json(res,503,{ok:false,reason:'journal_unavailable'});return true;
+      },close:()=>{}};
+    }) : null;
+
 const server=http.createServer(async(req,res)=>{
   try{
+    if(witnessRoute&&await witnessRoute.handle(req,res))return;
     const url=new URL(req.url||'/',baseUrl(req)),pathname=cleanPath(url.pathname);
 
     if((req.method==='GET'||req.method==='HEAD')&&pathname==='/health'){
@@ -108,6 +119,8 @@ const server=http.createServer(async(req,res)=>{
     else res.end();
   }
 });
+
+server.on('close',()=>witnessRoute?.close());
 
 server.on('clientError',(error,socket)=>{
   console.warn('xtream client error:',error.message);
